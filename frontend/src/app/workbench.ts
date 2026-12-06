@@ -1,9 +1,10 @@
 import { GlViewport } from "../core/gl_viewport";
 import { LutCubeView } from "../core/lut_cube_view";
+import { LutAtlasView } from "../core/lut_atlas_view";
 import type { ColorParams, ParamKey } from "../core/params";
-import { StateStore } from "../core/state_store";
+import { StateStore, type CompareMode, type PostFx } from "../core/state_store";
 import { HistogramView } from "../components/histogram_view";
-import { ParamPanel } from "../components/param_panel";
+import { buildTaPanel, ParamPanel } from "../components/param_panel";
 import { RgbWaveLoader } from "../components/rgb_wave_loader";
 import { buildTopToolbar } from "../components/top_toolbar";
 import { PresetGrid } from "../components/preset_grid";
@@ -57,6 +58,14 @@ const AI_INTENT_PRESETS: { label: string; prompt: string }[] = [
   },
 ];
 
+const FX_LABELS: Record<keyof PostFx, string> = {
+  bloom: "晕光",
+  cel_bands: "三渲二色阶",
+  cel_edge: "三渲二边缘描边",
+  aberration: "镜头色散",
+  vignette: "物理暗角",
+};
+
 export function mountWorkbench(host: HTMLElement): void {
   const store = new StateStore();
   let presets: PresetItem[] = [];
@@ -79,10 +88,21 @@ export function mountWorkbench(host: HTMLElement): void {
 
   const histCard = document.createElement("div");
   histCard.className = "glass-card";
-  histCard.innerHTML = '<div class="card-title">RGB · 亮度直方图</div>';
+  const scopeTabs = document.createElement("div");
+  scopeTabs.className = "scope-tabs";
+  scopeTabs.setAttribute("role", "group");
+  scopeTabs.setAttribute("aria-label", "监看工具");
+  scopeTabs.innerHTML = '<button type="button" aria-pressed="true">RGB 直方图</button>'
+    + '<button type="button" aria-pressed="false">矢量示波器</button>';
   const histHost = document.createElement("div");
-  histCard.appendChild(histHost);
+  histCard.append(scopeTabs, histHost);
   const histogram = new HistogramView(histHost);
+  const scopeButtons = Array.from(scopeTabs.querySelectorAll("button"));
+  scopeButtons.forEach((button, index) => button.addEventListener("click", () => {
+    if (button.getAttribute("aria-pressed") === "true") return;
+    scopeButtons.forEach((tab) => tab.setAttribute("aria-pressed", String(tab === button)));
+    histogram.setScope(index === 1);
+  }));
 
   const presetCard = document.createElement("div");
   presetCard.className = "glass-card";
@@ -115,6 +135,25 @@ export function mountWorkbench(host: HTMLElement): void {
   cubeCanvas.className = "viewport-canvas viewport-cube-canvas";
   cubeCanvas.style.display = "none";
   center.appendChild(cubeCanvas);
+  const atlas = new LutAtlasView(center);
+  const cubeControls = document.createElement("div");
+  cubeControls.className = "cube-controls";
+  cubeControls.innerHTML = `
+    <select aria-label="LUT 视图"><option value="cloud">3D 空间点云</option><option value="atlas">2D 纹理切片</option></select>
+    <select aria-label="切片轴" hidden><option value="b">B 轴切片</option><option value="g">G 轴切片</option><option value="r">R 轴切片</option></select>
+    <select aria-label="切片排列" hidden><option value="grid">矩阵网格</option><option value="strip">单行长条</option></select>`;
+  const [cubeView, sliceAxis, sliceLayout] = Array.from(cubeControls.querySelectorAll("select"));
+  cubeControls.hidden = true;
+  center.appendChild(cubeControls);
+  const heatLegend = document.createElement("div");
+  heatLegend.className = "heat-legend";
+  heatLegend.hidden = true;
+  heatLegend.innerHTML = '<span>RGB 映射距离</span><span>0</span><i><b hidden></b></i>'
+    + '<select aria-label="热力图量程"><option value="0.25">灵敏 0.25</option>'
+    + '<option value="0.5">标准 0.50</option></select>';
+  const heatRange = heatLegend.querySelector("select")!;
+  const heatMarker = heatLegend.querySelector("b")!;
+  center.appendChild(heatLegend);
 
   const emptyState = document.createElement("div");
   emptyState.className = "empty-state";
@@ -138,6 +177,10 @@ export function mountWorkbench(host: HTMLElement): void {
   const aiCard = document.createElement("div");
   aiCard.className = "glass-card";
   aiCard.innerHTML = '<div class="card-title">AI 自然语言调色</div>';
+  const aiDiagnosis = document.createElement("div");
+  aiDiagnosis.className = "ai-diagnosis";
+  aiDiagnosis.setAttribute("role", "status");
+  aiDiagnosis.hidden = true;
 
   const composer = document.createElement("div");
   composer.className = "ai-composer";
@@ -202,7 +245,7 @@ export function mountWorkbench(host: HTMLElement): void {
   const aiDiff = document.createElement("div");
   aiDiff.className = "ai-diff";
   aiDiff.hidden = true;
-  aiCard.append(composer, presetBlock, aiMeta, aiDiff);
+  aiCard.append(aiDiagnosis, composer, presetBlock, aiMeta, aiDiff);
 
   const paramScroll = document.createElement("div");
   paramScroll.className = "glass-card";
@@ -218,7 +261,19 @@ export function mountWorkbench(host: HTMLElement): void {
 
   const loader = new RgbWaveLoader(center);
   const gl = new GlViewport(canvas);
+  let heatmapMax: 0.25 | 0.5 = 0.25;
+  heatRange.addEventListener("change", () => {
+    heatmapMax = heatRange.value === "0.5" ? 0.5 : 0.25;
+    gl.setHeatmapMax(heatmapMax);
+    updateHeatMarker();
+  });
   const lutCube = new LutCubeView(cubeCanvas);
+  cubeView.addEventListener("change", () => syncUi());
+  const updateAtlas = () => {
+    atlas.setPresentation(sliceAxis.value as "r" | "g" | "b", sliceLayout.value as "grid" | "strip");
+  };
+  sliceAxis.addEventListener("change", updateAtlas);
+  sliceLayout.addEventListener("change", updateAtlas);
   if (import.meta.env.DEV) {
     (window as unknown as Record<string, unknown>).__glv = gl;
   }
@@ -236,7 +291,7 @@ export function mountWorkbench(host: HTMLElement): void {
     onZoomOut: () => applyZoom(zoom / 1.25),
     onFit: () => fitView(),
     onStrength: (value, commit) => store.setStrength(value, commit),
-    onBloom: (value) => store.setBloom(value),
+    onBloom: (value, commit) => store.setBloom(value, commit),
     onReset: resetAll,
   });
 
@@ -270,7 +325,12 @@ export function mountWorkbench(host: HTMLElement): void {
   });
 
   const probe = new ColorProbe(center);
+  probe.onOpenCube = () => {
+    cubeView.value = "cloud";
+    setCompareMode("lut3d");
+  };
   let lutSnapshot: LutSnapshot | null = null;
+  let externalLutId: string | undefined;
   let pinnedSrc: Vec3 | null = null;
 
   function setLutInfo(
@@ -278,12 +338,14 @@ export function mountWorkbench(host: HTMLElement): void {
     size: number,
     domainMin: Vec3,
     domainMax: Vec3,
-    external: boolean,
+    externalId?: string,
   ): void {
+    externalLutId = externalId;
     lutSnapshot = { samples, size, domainMin, domainMax };
+    atlas.setLut(lutSnapshot);
     const tag = `sRGB · ${size}³`;
     histogram.setLutTag(tag);
-    statusLut.textContent = external ? `外部 .cube · ${size}³` : `3D LUT · ${size}³`;
+    statusLut.textContent = externalId ? `外部 .cube · ${size}³` : `3D LUT · ${size}³`;
     refreshPin();
   }
 
@@ -294,9 +356,15 @@ export function mountWorkbench(host: HTMLElement): void {
       lutCube.setProbe(null);
       return;
     }
-    const { mapped, graded } = gradeColor(pinnedSrc, lutSnapshot, store.strength);
-    probe.setPinned({ src: pinnedSrc, graded });
+    const { mapped } = gradeColor(pinnedSrc, lutSnapshot, store.strength);
     lutCube.setProbe(pinnedSrc, mapped);
+    showPin();
+  }
+
+  function showPin(): void {
+    if (!pinnedSrc || !lutSnapshot) return;
+    const { mapped } = gradeColor(pinnedSrc, lutSnapshot, store.strength);
+    probe.setPinned({ src: pinnedSrc, mapped, cube: store.compareMode === "lut3d" });
   }
 
   function unpin(): void {
@@ -318,7 +386,7 @@ export function mountWorkbench(host: HTMLElement): void {
   const isHudControl = (target: EventTarget | null): boolean => {
     const el = target as Element | null;
     if (!el || typeof el.closest !== "function") return false;
-    return el.closest("button, input, a, .hud-bottom, .hud-top") !== null;
+    return el.closest("button, input, select, a, .hud-bottom, .hud-top, .is-cube-mode") !== null;
   };
 
   // 自动播放被拦截时，用户点一下画面即可恢复播放（只注册一次）
@@ -336,8 +404,12 @@ export function mountWorkbench(host: HTMLElement): void {
     // 手动改参数即代表已离开当前预设；clearActive 幂等，重复调用无额外开销
     presetGrid.clearActive();
   });
+  const syncTaPanel = buildTaPanel(paramScroll, (key, value, commit) => store.setTa(key, value, commit));
 
-  const scheduleBake = debounce(() => void rebakeLut(), 220);
+  const scheduleBake = debounce(() => {
+    if (!store.externalLut && paramsKey(store.params) !== lastBakeKey
+        && paramsKey(store.params) !== inflightBakeKey) void rebakeLut();
+  }, 220);
 
   store.subscribe(() => {
     syncUi();
@@ -375,7 +447,7 @@ export function mountWorkbench(host: HTMLElement): void {
       const samples = decodeLutBase64(data.data_b64);
       gl.uploadLut(samples, data.size, data.domain_min, data.domain_max);
       lutCube.setLut(samples, data.size, data.domain_min, data.domain_max);
-      setLutInfo(samples, data.size, data.domain_min, data.domain_max, false);
+      setLutInfo(samples, data.size, data.domain_min, data.domain_max);
       lastBakeKey = key;
       toolbar.setError("");
     } catch (e) {
@@ -392,22 +464,31 @@ export function mountWorkbench(host: HTMLElement): void {
 
   function syncUi(): void {
     paramPanel.sync(store.params);
+    syncTaPanel(store.ta);
     gl.setStrength(store.strength);
     gl.setBloom(store.bloom);
+    gl.setTa(store.ta);
     const cubeMode = store.compareMode === "lut3d";
+    const atlasMode = cubeMode && cubeView.value === "atlas";
+    const heatmapMode = store.compareMode === "heatmap";
     gl.setRenderPaused(cubeMode);
     canvas.style.visibility = cubeMode ? "hidden" : "visible";
-    cubeCanvas.style.display = cubeMode ? "block" : "none";
-    lutCube.setActive(cubeMode);
-    if (cubeMode) lutCube.resize();
+    cubeCanvas.style.display = cubeMode && !atlasMode ? "block" : "none";
+    lutCube.setActive(cubeMode && !atlasMode);
+    atlas.setActive(atlasMode);
+    if (cubeMode && !atlasMode) lutCube.resize();
+    cubeControls.hidden = !cubeMode;
+    sliceAxis.hidden = sliceLayout.hidden = !atlasMode;
+    heatLegend.hidden = !heatmapMode || !store.media;
     hud.set2dControlsVisible(!cubeMode);
     center.classList.toggle("is-cube-mode", cubeMode);
+    center.classList.toggle("is-atlas-mode", atlasMode);
     const mode =
       !cubeMode && store.holdOriginal
         ? 2
         : store.compareMode === "split"
           ? 1
-          : 0;
+          : heatmapMode ? 3 : 0;
     gl.setCompare(mode, store.splitRatio);
     toolbar.updateHistory(store.canUndo(), store.canRedo());
     hud.setStrength(store.strength);
@@ -419,12 +500,11 @@ export function mountWorkbench(host: HTMLElement): void {
     if (chip) chip.textContent = store.aiSource || "参数调色";
     if (summary) summary.textContent = store.aiSummary;
     updateMediaMeta();
-    if (pinnedSrc) refreshPin();
   }
 
   function updateMediaMeta(): void {
     const m = store.media;
-    emptyState.hidden = !!m;
+    emptyState.hidden = !!m || store.compareMode === "lut3d";
     center.classList.toggle("is-empty", !m);
     histCard.hidden = !m;
     const el = document.getElementById("media-meta");
@@ -442,6 +522,12 @@ export function mountWorkbench(host: HTMLElement): void {
   function resetAll(): void {
     store.resetParams();
     clearAiDiff();
+    unpin();
+    clearHoverProbe();
+    store.aiSummary = "";
+    store.aiSource = "";
+    aiDiagnosis.hidden = true;
+    store.emit();
     presetGrid.setActiveKey("identity");
     fitView();
     void rebakeLut();
@@ -471,9 +557,13 @@ export function mountWorkbench(host: HTMLElement): void {
       content_url: mediaContentUrl(up.media_id),
     };
     if (mediaEl) {
+      gl.setSource(null);
       mediaEl.remove();
       mediaEl = null;
     }
+    unpin();
+    clearHoverProbe();
+    aiDiagnosis.hidden = true;
     hud.setMedia({ width: up.width, height: up.height });
     const url = store.media.content_url;
     if (up.kind === "video") {
@@ -507,6 +597,7 @@ export function mountWorkbench(host: HTMLElement): void {
         }
       };
       const onReady = () => {
+        if (mediaEl !== video) return;
         gl.setSource(video);
         gl.notifySourceReady();
         toolbar.setError("");
@@ -523,14 +614,15 @@ export function mountWorkbench(host: HTMLElement): void {
       const img = new Image();
       img.crossOrigin = "anonymous";
       const onReady = () => {
+        if (mediaEl !== img) return;
         gl.setSource(img);
         gl.notifySourceReady();
         toolbar.setError("");
       };
       img.addEventListener("load", onReady);
       img.addEventListener("error", onDecodeError);
-      img.src = url;
       mediaEl = img;
+      img.src = url;
       hud.attachVideo(null);
       if (img.complete && img.naturalWidth > 0) onReady();
     }
@@ -542,14 +634,31 @@ export function mountWorkbench(host: HTMLElement): void {
   /* ---------------- AI ---------------- */
   async function runAi(): Promise<void> {
     const intent = aiInput.value.trim();
-    if (!intent) return;
+    if (!intent || aiBtn.disabled) return;
+    aiBtn.disabled = true;
+    aiDiagnosis.hidden = true;
+    const mediaAtRequest = store.media;
+    const imageContext = gl.captureAiContext();
     loader.show();
     try {
       const before = { ...store.params };
-      const proposal = await api.aiPropose(intent, store.params, true);
+      const beforeFx = store.postFx();
+      const proposal = await api.aiPropose(intent, before, true, imageContext, beforeFx);
       const validated = await api.validateParams(proposal.params);
-      store.setParams(validated.params);
-      showAiDiff(before, store.params);
+      if (mediaAtRequest !== store.media) return;
+      store.setParams(validated.params, proposal.post_fx);
+      const stats = imageContext?.imageStats;
+      const label = proposal.image_context === "vision" ? "已结合原图视觉分析"
+        : proposal.image_context === "stats" ? "已结合原图影调统计"
+        : "原图采样 · 离线规则";
+      if (stats) {
+        aiDiagnosis.textContent = `${label}（均亮 ${stats.mean_luma.toFixed(2)} · 暗部 ${stats.shadow_clip_pct.toFixed(1)}%）`;
+        aiDiagnosis.hidden = false;
+      } else if (proposal.image_context === "vision") {
+        aiDiagnosis.textContent = label;
+        aiDiagnosis.hidden = false;
+      }
+      showAiDiff(before, store.params, beforeFx, store.postFx());
       // AI 给出的参数不再等于任何离线预设，清掉左侧高亮避免状态误导
       presetGrid.clearActive();
       store.aiSummary = proposal.summary;
@@ -564,6 +673,7 @@ export function mountWorkbench(host: HTMLElement): void {
       toolbar.setStatus(e instanceof Error ? e.message : "AI 调色失败");
     } finally {
       await loader.hide();
+      aiBtn.disabled = false;
     }
   }
 
@@ -573,18 +683,27 @@ export function mountWorkbench(host: HTMLElement): void {
   }
 
   /** 对比 AI 调色前后的 16 维参数，高亮变化项并列出变化量 */
-  function showAiDiff(before: ColorParams, after: ColorParams): void {
+  function showAiDiff(before: ColorParams, after: ColorParams, beforeFx: PostFx, afterFx: PostFx): void {
     const changed = PARAM_KEYS.filter((key) => {
       const eps = key === "exposure_ev" ? 0.005 : 0.5;
       return Math.abs(after[key] - before[key]) > eps;
     });
     paramPanel.highlightChanged(changed);
-    if (changed.length === 0) {
+    const fxChanged = (Object.keys(FX_LABELS) as (keyof PostFx)[])
+      .filter(key => Math.abs(afterFx[key] - beforeFx[key]) >= (key === "bloom" ? 0.005 : 0.5));
+    hud.highlightBloom(fxChanged.includes("bloom"));
+    for (const row of paramScroll.querySelectorAll<HTMLElement>("[data-fx]")) {
+      const highlighted = fxChanged.includes(row.dataset.fx as keyof PostFx);
+      row.classList.toggle("ai-changed", highlighted);
+      const group = row.closest("details");
+      if (highlighted && group) group.open = true;
+    }
+    if (!changed.length && !fxChanged.length) {
       aiDiff.innerHTML = '<div class="ai-diff-head">AI 未改动任何参数</div>';
       aiDiff.hidden = false;
       return;
     }
-    const rows = changed
+    const paramRows = changed
       .map((key) => {
         const delta = after[key] - before[key];
         const deltaText = `${delta > 0 ? "+" : ""}${formatValue(key, delta)}`;
@@ -593,7 +712,15 @@ export function mountWorkbench(host: HTMLElement): void {
           <span class="ai-diff-delta ${delta > 0 ? "up" : "down"}">${deltaText}</span>`;
       })
       .join("");
-    aiDiff.innerHTML = `<div class="ai-diff-head">AI 调整了 ${changed.length} 项参数</div><div class="ai-diff-list">${rows}</div>`;
+    const fxRows = fxChanged.map(key => {
+      const percent = key === "bloom";
+      const value = (n: number) => `${Math.round(n * (percent ? 100 : 1))}${percent ? "%" : ""}`;
+      const delta = afterFx[key] - beforeFx[key];
+      return `<span class="ai-diff-name">${FX_LABELS[key]}</span>
+        <span class="ai-diff-range">${value(beforeFx[key])} → ${value(afterFx[key])}</span>
+        <span class="ai-diff-delta ${delta > 0 ? "up" : "down"}">${delta > 0 ? "+" : ""}${value(delta)}</span>`;
+    }).join("");
+    aiDiff.innerHTML = `<div class="ai-diff-head">AI 调整了 ${changed.length + fxChanged.length} 项参数</div><div class="ai-diff-list">${paramRows}${fxRows}</div>`;
     aiDiff.hidden = false;
   }
 
@@ -601,6 +728,8 @@ export function mountWorkbench(host: HTMLElement): void {
     aiDiff.hidden = true;
     aiDiff.replaceChildren();
     paramPanel.clearHighlight();
+    hud.highlightBloom(false);
+    paramScroll.querySelectorAll(".ta-row.ai-changed").forEach(row => row.classList.remove("ai-changed"));
   }
 
   /* ---------------- .cube 导入 ---------------- */
@@ -609,9 +738,12 @@ export function mountWorkbench(host: HTMLElement): void {
     try {
       const lut = await api.uploadCube(file);
       const samples = decodeLutBase64(lut.data_b64);
+      ++bakeGen;
+      inflightBakeKey = "";
+      lastBakeKey = "";
       gl.uploadLut(samples, lut.size, lut.domain_min, lut.domain_max);
       lutCube.setLut(samples, lut.size, lut.domain_min, lut.domain_max);
-      setLutInfo(samples, lut.size, lut.domain_min, lut.domain_max, true);
+      setLutInfo(samples, lut.size, lut.domain_min, lut.domain_max, lut.sha256);
       store.externalLut = true;
       store.strength = 1;
       // 外部 .cube 完全替换了参数效果，任何预设高亮都已失效
@@ -642,6 +774,7 @@ export function mountWorkbench(host: HTMLElement): void {
     const token = ++exportToken;
     window.clearTimeout(exportClearTimer);
     toolbar.setExporting(true);
+    toolbar.setError("");
     toolbar.setProgress(0, "提交导出任务…");
     try {
       let jobId: string;
@@ -650,6 +783,9 @@ export function mountWorkbench(host: HTMLElement): void {
           store.media.media_id,
           store.params,
           store.strength,
+          "PNG",
+          store.postFx(),
+          store.externalLut ? externalLutId : undefined,
         );
         jobId = r.job_id;
       } else if (kind === "video" && store.media) {
@@ -669,6 +805,9 @@ export function mountWorkbench(host: HTMLElement): void {
       if (final.status === "done") {
         triggerJobDownload(jobId);
         toolbar.setProgress(1, "导出完成");
+        if (kind === "lut" && final.detail?.warning) {
+          toolbar.setError(`LUT 探针误差超阈值 · ${String(final.detail.detail)}`);
+        }
       } else {
         toolbar.setStatus(final.error || "导出失败");
       }
@@ -704,7 +843,7 @@ export function mountWorkbench(host: HTMLElement): void {
       store.holdOriginal = true;
       store.emit();
     }
-    if (ev.button === 1 || (spaceDown && ev.button === 0)) {
+    if (ev.button === 1 || ((spaceDown || store.compareMode === "heatmap") && ev.button === 0)) {
       panning = true;
       lastX = ev.clientX;
       lastY = ev.clientY;
@@ -741,39 +880,55 @@ export function mountWorkbench(host: HTMLElement): void {
   /* ---------------- 取色 ---------------- */
   let probeEvent: MouseEvent | null = null;
   let probeRaf = 0;
+  let activeDistance: number | null = null;
 
-  function sampleAt(ev: MouseEvent): { src: Vec3; graded: Vec3 } | null {
+  function updateHeatMarker(): void {
+    heatMarker.hidden = activeDistance === null || store.compareMode !== "heatmap";
+    if (activeDistance !== null) {
+      heatMarker.style.left = `${Math.min(1, activeDistance / heatmapMax) * 100}%`;
+    }
+  }
+
+  function clearHoverProbe(): void {
+    probeEvent = null;
+    probe.hide();
+    activeDistance = null;
+    updateHeatMarker();
+  }
+
+  function sampleAt(ev: MouseEvent): { src: Vec3; mapped: Vec3; graded: Vec3 } | null {
     if (!mediaEl || !lutSnapshot || !gl.hasSource) return null;
     const uv = gl.clientToImageUv(ev.clientX, ev.clientY);
     if (!uv) return null;
     const src = probe.readPixel(mediaEl, uv.u, uv.v);
     if (!src) return null;
-    return { src, graded: gradeColor(src, lutSnapshot, store.strength).graded };
+    return { src, ...gradeColor(src, lutSnapshot, store.strength) };
   }
 
   function runProbe(): void {
     probeRaf = 0;
     const ev = probeEvent;
     if (!ev || panning || store.compareMode === "lut3d") {
-      probe.hide();
+      clearHoverProbe();
       return;
     }
     const hit = sampleAt(ev);
     if (!hit) {
-      probe.hide();
+      clearHoverProbe();
       return;
     }
-    probe.showAt(ev.clientX, ev.clientY, hit.src, hit.graded);
+    activeDistance = store.compareMode === "heatmap"
+      ? Math.hypot(hit.mapped[0] - hit.src[0], hit.mapped[1] - hit.src[1], hit.mapped[2] - hit.src[2])
+      : null;
+    updateHeatMarker();
+    probe.showAt(ev.clientX, ev.clientY, hit.src, hit.graded, activeDistance);
   }
 
   canvas.addEventListener("mousemove", (ev) => {
     probeEvent = ev;
     if (!probeRaf) probeRaf = requestAnimationFrame(runProbe);
   });
-  canvas.addEventListener("mouseleave", () => {
-    probeEvent = null;
-    probe.hide();
-  });
+  canvas.addEventListener("mouseleave", clearHoverProbe);
   canvas.addEventListener("click", (ev) => {
     if (!ev.shiftKey) return;
     if (pinnedSrc) {
@@ -841,10 +996,16 @@ export function mountWorkbench(host: HTMLElement): void {
     if (file) importDropped(file);
   });
 
+  function restoreHistory(direction: "undo" | "redo"): void {
+    const previous = paramsKey(store.params);
+    if (store[direction]() && previous !== paramsKey(store.params)) void rebakeLut();
+  }
+
   window.addEventListener("keydown", (ev) => {
     const editing =
       ev.target instanceof HTMLTextAreaElement ||
-      ev.target instanceof HTMLInputElement;
+      ev.target instanceof HTMLInputElement ||
+      ev.target instanceof HTMLSelectElement;
     if (ev.key === "Escape" && pinnedSrc) unpin();
     if (ev.key === " " && !editing) {
       spaceDown = true;
@@ -852,11 +1013,11 @@ export function mountWorkbench(host: HTMLElement): void {
     }
     if (ev.ctrlKey && ev.key.toLowerCase() === "z") {
       ev.preventDefault();
-      if (store.undo()) void rebakeLut();
+      restoreHistory("undo");
     }
     if (ev.ctrlKey && ev.key.toLowerCase() === "y") {
       ev.preventDefault();
-      if (store.redo()) void rebakeLut();
+      restoreHistory("redo");
     }
   });
   window.addEventListener("keyup", (ev) => {
@@ -868,16 +1029,16 @@ export function mountWorkbench(host: HTMLElement): void {
   toolbar.onImportImage = (f) => void loadMedia(f);
   toolbar.onImportVideo = (f) => void loadMedia(f);
   toolbar.onImportCube = (f) => void importCube(f);
-  toolbar.onCompareChange = (mode) => {
+  function setCompareMode(mode: CompareMode): void {
     store.compareMode = mode;
+    toolbar.selectCompareMode(mode);
+    clearHoverProbe();
     store.emit();
-  };
-  toolbar.onUndo = () => {
-    if (store.undo()) void rebakeLut();
-  };
-  toolbar.onRedo = () => {
-    if (store.redo()) void rebakeLut();
-  };
+    showPin();
+  }
+  toolbar.onCompareChange = setCompareMode;
+  toolbar.onUndo = () => restoreHistory("undo");
+  toolbar.onRedo = () => restoreHistory("redo");
   toolbar.onExport = (k) => void runExport(k);
 
   syncUi();

@@ -22,6 +22,7 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -81,14 +82,14 @@ GLuint compileShader(GLenum type, const std::string& source,
     glCompileShader(shader);
     GLint ok = GL_FALSE;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    char log[4096] = {0};
+    glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
     if (ok != GL_TRUE) {
-        char log[4096] = {0};
-        // 取出编译器的报错原文（行号、语法问题），截断到 4095 字节以免溢出。
-        glGetShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
         error = "shader compile failed (" + label + "): " + log;
         glDeleteShader(shader);
         return 0;
     }
+    if (log[0]) std::fprintf(stderr, "shader compile log: %s\n", log);
     return shader;
 }
 
@@ -98,7 +99,52 @@ struct GlObjects {
     GLuint lutTexture = 0;    // 查找表，GL_TEXTURE_3D / GL_RGB32F
     GLuint colorTexture = 0;  // 离屏颜色附件，画完后从这里读回
     GLuint fbo = 0;           // 帧缓冲对象，把绘制目标从窗口改到 colorTexture
+    ~GlObjects() {
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (colorTexture) glDeleteTextures(1, &colorTexture);
+        if (lutTexture) glDeleteTextures(1, &lutTexture);
+        if (inputTexture) glDeleteTextures(1, &inputTexture);
+    }
 };
+
+struct PostTarget {
+    GLuint texture = 0;
+    GLuint fbo = 0;
+    ~PostTarget() {
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (texture) glDeleteTextures(1, &texture);
+    }
+
+    bool create(int width, int height, const char* label, std::string& error) {
+        glGenTextures(1, &texture);
+        glBindTexture(GL_TEXTURE_2D, texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+        if (!checkGl(label, error)) return false;
+        glGenFramebuffers(1, &fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, texture, 0);
+        const auto status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        if (status != GL_FRAMEBUFFER_COMPLETE) {
+            error = std::string(label) + ": framebuffer incomplete " + std::to_string(status);
+            return false;
+        }
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        return checkGl(label, error);
+    }
+};
+
+void bindTexture(GLuint program, const char* name, int unit, GLuint texture) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glUniform1i(glGetUniformLocation(program, name), unit);
+}
 
 }  // namespace
 
@@ -106,13 +152,17 @@ GlRenderer::~GlRenderer() { shutdown(); }
 
 // 【模块功能】一次性准备上下文、着色器程序和空 VAO，并设好“像素精确”的全局状态。
 // 【渲染管线阶段】任何 render 之前。重复调用直接返回成功，避免重建窗口。
-bool GlRenderer::init(const std::string& shaderDir, std::string& error) {
+bool GlRenderer::init(const std::string& shaderDir, std::string& error, bool enablePostFx) {
     if (initialized_) return true;
     if (!initGlfw(error)) {
         shutdown();
         return false;
     }
-    if (!loadProgram(shaderDir, error)) {
+    if (!loadProgram(shaderDir, "grade.frag", program_, error) ||
+        (enablePostFx &&
+         (!loadProgram(shaderDir, "bloom_extract.frag", extract_, error) ||
+          !loadProgram(shaderDir, "bloom_blur.frag", blur_, error) ||
+          !loadProgram(shaderDir, "post_composite.frag", composite_, error)))) {
         shutdown();
         return false;
     }
@@ -131,9 +181,8 @@ bool GlRenderer::init(const std::string& shaderDir, std::string& error) {
     glDisable(GL_DITHER);       // 关闭抖动：8 位量化时不要加噪声，保证回读结果可复现。
     glDisable(GL_SCISSOR_TEST); // 关闭剪裁矩形：允许写满整个视口，不被残留的 scissor 框切掉。
     glDisable(GL_CULL_FACE);    // 关闭背面剔除：大三角形的绕序无需关心，三个顶点都必须保留。
-    // 关闭帧缓冲 sRGB 编码。若开启，驱动会在写入 GL_RGBA8 时再做一次线性→sRGB。
-    // 本管线约定“编码域进、编码域出”（ADR-004），着色器里的数值已经是 sRGB，
-    // 再转一次会把中间调压暗，和 CPU 参考对不上。
+    // 单遍和多遍共用编码域。本管线使用线性格式 GL_RGBA8，也显式关闭
+    // 自动转换，避免将来绑定 sRGB 附件时对已经编码的像素再次编码。
     glDisable(GL_FRAMEBUFFER_SRGB);
     // 像素传输对齐设为 1 字节。默认是 4，宽度不是 4 的倍数时，行尾会被驱动插入填充字节，
     // 导致上传和 glReadPixels 的布局与紧凑的 RGBA 缓冲错位。
@@ -219,10 +268,11 @@ bool GlRenderer::initGlfw(std::string& error) {
 
 // 【模块功能】读入两份 GLSL，分别编译，再链接成一个可 glUseProgram 的程序。
 // 【渲染管线阶段】顶点着色器 + 片元着色器链接。链完即可删除着色器对象，程序仍保留机器码。
-bool GlRenderer::loadProgram(const std::string& shaderDir, std::string& error) {
-    std::filesystem::path dir(shaderDir);
+bool GlRenderer::loadProgram(const std::string& shaderDir, const char* fragment,
+                             unsigned int& program, std::string& error) {
+    const auto dir = std::filesystem::u8path(shaderDir);
     const std::filesystem::path vertPath = dir / "fullscreen.vert";
-    const std::filesystem::path fragPath = dir / "grade.frag";
+    const std::filesystem::path fragPath = dir / fragment;
     const std::string vertSrc = readTextFile(vertPath);
     const std::string fragSrc = readTextFile(fragPath);
     if (vertSrc.empty()) {
@@ -243,24 +293,25 @@ bool GlRenderer::loadProgram(const std::string& shaderDir, std::string& error) {
     }
 
     // glCreateProgram：申请程序对象，用来装链接后的整条可编程管线。
-    program_ = glCreateProgram();
+    program = glCreateProgram();
     // glAttachShader：把已编译的顶点、片元着色器挂到程序上。链接时驱动会把接口（vUv 等）对上。
-    glAttachShader(program_, vert);
-    glAttachShader(program_, frag);
+    glAttachShader(program, vert);
+    glAttachShader(program, frag);
     // glLinkProgram：生成可执行的 GPU 程序。uniform 位置在链接之后才固定。
-    glLinkProgram(program_);
+    glLinkProgram(program);
     // 链接完成后着色器对象可以删。程序已经持有链接结果，删的是中间编译单元，不是最终程序。
     glDeleteShader(vert);
     glDeleteShader(frag);
 
     GLint ok = GL_FALSE;
-    glGetProgramiv(program_, GL_LINK_STATUS, &ok);
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    char log[4096] = {0};
+    glGetProgramInfoLog(program, sizeof(log) - 1, nullptr, log);
     if (ok != GL_TRUE) {
-        char log[4096] = {0};
-        glGetProgramInfoLog(program_, sizeof(log) - 1, nullptr, log);
-        error = std::string("shader link failed: ") + log;
+        error = std::string("shader link failed (") + fragment + "): " + log;
         return false;
     }
+    if (log[0]) std::fprintf(stderr, "shader link log (%s): %s\n", fragment, log);
     return checkGl("link program", error);
 }
 
@@ -268,7 +319,8 @@ bool GlRenderer::loadProgram(const std::string& shaderDir, std::string& error) {
 // 【关键参数】strength ∈ [0,1]；lut.size ∈ [2,65]；原图单边不得超过 GL_MAX_TEXTURE_SIZE。
 // 【渲染管线阶段】纹理上传 → FBO 绑定 → 绘制 → 回读。程序和 VAO 在多次调用之间复用。
 bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
-                        float strength, RgbaImage& output, std::string& error) {
+                        float strength, RgbaImage& output, std::string& error,
+                        const PostFxParams& fx) {
     if (!initialized_) {
         error = "renderer not initialized";
         return false;
@@ -304,6 +356,12 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
 
     GlObjects obj;
     bool ok = true;
+    const bool hasPostFx = fx.active();
+    if (hasPostFx && !composite_) {
+        error = "post-processing programs not initialized";
+        return false;
+    }
+    glActiveTexture(GL_TEXTURE0);
 
     // 再次钉死对齐，防止其它代码把 PACK/UNPACK 改回 4。
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -365,8 +423,13 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
         // 这张纹理不上传像素（data=nullptr），只按原图尺寸分配 GPU 内存，作为绘制目标。
         glGenTextures(1, &obj.colorTexture);
         glBindTexture(GL_TEXTURE_2D, obj.colorTexture);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        const GLint filter = hasPostFx ? GL_LINEAR : GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        if (hasPostFx) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(input.width),
                      static_cast<GLsizei>(input.height), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, nullptr);
@@ -391,6 +454,7 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
         // 指定绘制和读取都走颜色附件 0。不设的话，部分驱动仍指着窗口的前后缓冲。
         glDrawBuffer(GL_COLOR_ATTACHMENT0);
         glReadBuffer(GL_COLOR_ATTACHMENT0);
+        if (ok) ok = checkGl("create grade framebuffer", error);
     }
 
     if (ok) {
@@ -420,11 +484,15 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
         // 没有 VBO：顶点位置由着色器里的 gl_VertexID 生成（见 fullscreen.vert）。
         glDrawArrays(GL_TRIANGLES, 0, 3);
         // 画完再同步一次，确保颜色附件写完，后面的 glReadPixels 不会读到半帧。
-        glFinish();
+        if (!hasPostFx) glFinish();
         ok = ok && checkGl("draw", error);
     }
 
-    if (ok) {
+    if (ok && hasPostFx) {
+        ok = renderPostFx(obj.inputTexture, obj.colorTexture,
+                          static_cast<int>(input.width), static_cast<int>(input.height),
+                          fx, output, error);
+    } else if (ok) {
         // ---------- 回读 ----------
         output.width = input.width;
         output.height = input.height;
@@ -443,10 +511,6 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
     glBindFramebuffer(GL_FRAMEBUFFER, 0);  // 0 表示回到窗口默认帧缓冲。
     glBindVertexArray(0);
     glUseProgram(0);
-    if (obj.fbo) glDeleteFramebuffers(1, &obj.fbo);
-    if (obj.colorTexture) glDeleteTextures(1, &obj.colorTexture);
-    if (obj.lutTexture) glDeleteTextures(1, &obj.lutTexture);
-    if (obj.inputTexture) glDeleteTextures(1, &obj.inputTexture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
 
@@ -454,12 +518,79 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
     return ok;
 }
 
+bool GlRenderer::renderPostFx(GLuint image, GLuint graded, int width, int height,
+                              const PostFxParams& fx, RgbaImage& output, std::string& error) {
+    // 临时目标在任何提前返回路径均自动释放。Bloom 先提取亮部，再在半分辨率上做两轮可分离模糊。
+    PostTarget ping, pong, result, black;
+    const int halfWidth = std::max(1, width / 2);
+    const int halfHeight = std::max(1, height / 2);
+    const float bloom = fx.bloom > 1e-3f ? fx.bloom : 0.0f;
+    if (bloom > 0.0f) {
+        if (!ping.create(halfWidth, halfHeight, "bloom ping", error) ||
+            !pong.create(halfWidth, halfHeight, "bloom pong", error)) return false;
+        glViewport(0, 0, halfWidth, halfHeight);
+        glBindFramebuffer(GL_FRAMEBUFFER, ping.fbo);
+        glUseProgram(extract_);
+        bindTexture(extract_, "uTex", 0, graded);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (!checkGl("bloom extract", error)) return false;
+
+        glUseProgram(blur_);
+        const auto direction = glGetUniformLocation(blur_, "uDirection");
+        const auto scale = glGetUniformLocation(blur_, "uTexelScale");
+        for (const float step : {1.0f, 2.0f}) {
+            glUniform1f(scale, step);
+            glBindFramebuffer(GL_FRAMEBUFFER, pong.fbo);
+            bindTexture(blur_, "uTex", 0, ping.texture);
+            glUniform2f(direction, 1, 0);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindFramebuffer(GL_FRAMEBUFFER, ping.fbo);
+            bindTexture(blur_, "uTex", 0, pong.texture);
+            glUniform2f(direction, 0, 1);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        if (!checkGl("bloom blur", error)) return false;
+    } else {
+        const unsigned char pixel[] = {0, 0, 0, 255};
+        glGenTextures(1, &black.texture);
+        glBindTexture(GL_TEXTURE_2D, black.texture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, pixel);
+        if (!checkGl("bloom placeholder", error)) return false;
+    }
+    if (!result.create(width, height, "post composite", error)) return false;
+    glViewport(0, 0, width, height);
+    glUseProgram(composite_);
+    bindTexture(composite_, "uImage", 0, image);
+    bindTexture(composite_, "uGraded", 1, graded);
+    bindTexture(composite_, "uBloom", 2, bloom > 0.0f ? ping.texture : black.texture);
+    glUniform1f(glGetUniformLocation(composite_, "uBloomAmt"), bloom);
+    // 统一打包顺序：色阶、描边、色散、暗角。晕光走独立的 0–1 uniform。
+    glUniform4f(glGetUniformLocation(composite_, "uTa"),
+                fx.cel_bands, fx.cel_edge, fx.aberration, fx.vignette);
+    glUniform2f(glGetUniformLocation(composite_, "uTexSize"),
+                static_cast<float>(width), static_cast<float>(height));
+    glUniform1f(glGetUniformLocation(composite_, "uImageAspect"),
+                static_cast<float>(width) / static_cast<float>(height));
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    if (!checkGl("post composite", error)) return false;
+
+    output.width = width;
+    output.height = height;
+    output.pixels.resize(static_cast<std::size_t>(width) * height * 4u);
+    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, output.pixels.data());
+    return checkGl("post glReadPixels", error);
+}
+
 // 【模块功能】按依赖顺序释放 GPU 对象，再拆窗口。析构和 init 失败都会走到这里。
 void GlRenderer::shutdown() {
     if (initialized_ || program_ != 0) {
-        if (program_ != 0) {
-            glDeleteProgram(program_);
-            program_ = 0;
+        for (auto* program : {&program_, &extract_, &blur_, &composite_}) {
+            if (*program != 0) glDeleteProgram(*program);
+            *program = 0;
         }
         if (vao_ != 0) {
             glDeleteVertexArrays(1, &vao_);

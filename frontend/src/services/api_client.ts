@@ -1,4 +1,6 @@
 import type { ColorParams } from "../core/params";
+import type { AiImageContext } from "../core/image_context";
+import type { PostFx } from "../core/state_store";
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined)?.replace(
   /\/$/,
@@ -71,6 +73,8 @@ export interface AiProposal {
   source: string;
   provider: string;
   model: string;
+  image_context?: "vision" | "stats";
+  post_fx?: PostFx;
 }
 
 export interface JobStatus {
@@ -122,11 +126,20 @@ export const api = {
     intent: string,
     current_params: ColorParams,
     allow_offline_fallback = true,
+    imageContext: AiImageContext | null = null,
+    postFx?: PostFx,
   ) =>
     request<AiProposal>("/api/ai/propose", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ intent, current_params, allow_offline_fallback }),
+      body: JSON.stringify({
+        intent,
+        current_params,
+        allow_offline_fallback,
+        image_stats: imageContext?.imageStats ?? null,
+        image_data_url: imageContext?.imageDataUrl ?? null,
+        post_fx: postFx,
+      }),
     }),
 
   bakeLut: (params: ColorParams, size = 33) =>
@@ -166,11 +179,13 @@ export const api = {
     params: ColorParams,
     strength = 1,
     format = "PNG",
+    postFx?: PostFx,
+    externalLutId?: string,
   ) =>
     request<{ job_id: string }>("/api/export/image", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ media_id, params, strength, format }),
+      body: JSON.stringify({ media_id, params, strength, format, post_fx: postFx, external_lut_id: externalLutId }),
     }),
 
   exportVideo: (media_id: string, params: ColorParams, strength = 1) =>

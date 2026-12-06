@@ -42,6 +42,7 @@ const VS_POINTS = `#version 300 es
 layout(location = 0) in vec3 aPos;    // 查表后的颜色，已减去 0.5，使立方体中心落在原点
 layout(location = 1) in vec3 aColor;  // 与位置对应的 RGB，用来给点上色
 uniform mat4 uMvp;
+uniform float uProbeFocus;
 out vec3 vColor;
 void main() {
   vColor = aColor;
@@ -52,7 +53,7 @@ void main() {
   // max(0.05, ...) 防止除以过小的数把点放得无限大。
   float ndcScale = 1.0 / max(0.05, -clip.z);
   // 近处的点更大。夹在 2 到 18 像素之间，避免远点消失、近点糊成一块
-  gl_PointSize = clamp(2.5 + ndcScale * 10.0, 2.0, 18.0);
+  gl_PointSize = clamp(2.5 + ndcScale * 10.0, 2.0, 18.0) * uProbeFocus;
 }
 `;
 
@@ -60,24 +61,51 @@ void main() {
 const FS_POINTS = `#version 300 es
 precision highp float;
 in vec3 vColor;
+uniform float uProbeFocus;
 out vec4 fragColor;
 void main() {
   vec2 d = gl_PointCoord - vec2(0.5);  // 移到点精灵中心
   // 到中心的距离平方 > 0.5² 就在圆外。discard 丢掉这个片元，既不写颜色也不写深度
   if (dot(d, d) > 0.25) discard;
-  fragColor = vec4(vColor, 1.0);
+  fragColor = vec4(vColor * uProbeFocus, 1.0);
 }
 `;
 
-// 【着色器】取样点标记。固定像素大小，琥珀色外环 + 深色内描边 + 中心填充该点颜色。
+const VS_VECTOR = `#version 300 es
+uniform mat4 uMvp;
+uniform vec3 uStart;
+uniform vec3 uEnd;
+uniform vec2 uViewport;
+uniform float uWidth;
+void main() {
+  vec4 a = uMvp * vec4(uStart, 1.0);
+  vec4 b = uMvp * vec4(uEnd, 1.0);
+  vec2 delta = (b.xy / b.w - a.xy / a.w) * uViewport;
+  vec2 normal = vec2(-delta.y, delta.x) / max(0.001, length(delta));
+  const vec2 corners[6] = vec2[6](
+    vec2(0,-1), vec2(1,-1), vec2(0,1), vec2(0,1), vec2(1,-1), vec2(1,1)
+  );
+  vec2 corner = corners[gl_VertexID];
+  vec4 point = mix(a, b, corner.x);
+  point.xy += normal * corner.y * uWidth * point.w / uViewport;
+  gl_Position = point;
+}
+`;
+
+const FS_VECTOR = `#version 300 es
+precision highp float;
+out vec4 fragColor;
+void main() {
+  fragColor = vec4(1.0, 0.68, 0.19, 1.0);
+}
+`;
+
+// 固定像素点标记。起点白色空心环，终点琥珀色环。
 const VS_MARKER = `#version 300 es
 layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aColor;
 uniform mat4 uMvp;
 uniform float uSize;   // 点精灵边长（设备像素）
-out vec3 vColor;
 void main() {
-  vColor = aColor;
   gl_Position = uMvp * vec4(aPos, 1.0);
   gl_PointSize = uSize;
 }
@@ -85,14 +113,13 @@ void main() {
 
 const FS_MARKER = `#version 300 es
 precision highp float;
-in vec3 vColor;
+uniform bool uDestination;
 out vec4 fragColor;
 void main() {
   float d = length(gl_PointCoord - vec2(0.5));
-  if (d > 0.5) discard;
-  vec3 ring = vec3(1.0, 0.71, 0.32);
-  vec3 c = d > 0.38 ? ring : (d > 0.31 ? vec3(0.04) : vColor);
-  fragColor = vec4(c, 1.0);
+  if (d > 0.5 || d < 0.34) discard;
+  vec3 ring = uDestination ? vec3(1.0, 0.67, 0.16) : vec3(1.0);
+  fragColor = vec4(ring, 1.0);
 }
 `;
 
@@ -345,21 +372,24 @@ export class LutCubeView {
   private progPoints: WebGLProgram;
   private lineVao: WebGLVertexArrayObject;
   private pointVao: WebGLVertexArrayObject;
+  private linePosBuf!: WebGLBuffer;
+  private lineColorBuf!: WebGLBuffer;
   private pointPosBuf: WebGLBuffer;
   private pointColBuf: WebGLBuffer;
   private lineCount = 0;
   private pointCount = 0;
   private locLineMvp: WebGLUniformLocation | null;
   private locPointMvp: WebGLUniformLocation | null;
+  private locPointFocus: WebGLUniformLocation | null;
   private progMarker: WebGLProgram;
   private locMarkerMvp: WebGLUniformLocation | null;
   private locMarkerSize: WebGLUniformLocation | null;
-  private probeLineVao: WebGLVertexArrayObject;
-  private probeLinePos: WebGLBuffer;
-  private probeLineCol: WebGLBuffer;
+  private locMarkerDestination: WebGLUniformLocation | null;
+  private progVector: WebGLProgram;
+  private vectorLoc: Record<string, WebGLUniformLocation | null>;
+  private probePositions = new Float32Array(6);
   private probePointVao: WebGLVertexArrayObject;
   private probePointPos: WebGLBuffer;
-  private probePointCol: WebGLBuffer;
   private probeActive = false;
   private yaw = 0.785;
   private pitch = -0.62;
@@ -369,6 +399,8 @@ export class LutCubeView {
   private lastY = 0;
   private raf = 0;
   private active = false;
+  private destroyed = false;
+  private readonly interaction = new AbortController();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -383,6 +415,7 @@ export class LutCubeView {
     this.progPoints = this.createProgram(VS_POINTS, FS_POINTS);
     this.locLineMvp = gl.getUniformLocation(this.progLines, "uMvp");
     this.locPointMvp = gl.getUniformLocation(this.progPoints, "uMvp");
+    this.locPointFocus = gl.getUniformLocation(this.progPoints, "uProbeFocus");
     this.lineVao = gl.createVertexArray()!;
     this.pointVao = gl.createVertexArray()!;
     this.pointPosBuf = gl.createBuffer()!;
@@ -390,16 +423,19 @@ export class LutCubeView {
     this.progMarker = this.createProgram(VS_MARKER, FS_MARKER);
     this.locMarkerMvp = gl.getUniformLocation(this.progMarker, "uMvp");
     this.locMarkerSize = gl.getUniformLocation(this.progMarker, "uSize");
-    this.probeLineVao = gl.createVertexArray()!;
-    this.probeLinePos = gl.createBuffer()!;
-    this.probeLineCol = gl.createBuffer()!;
+    this.locMarkerDestination = gl.getUniformLocation(this.progMarker, "uDestination");
+    this.progVector = this.createProgram(VS_VECTOR, FS_VECTOR);
+    this.vectorLoc = Object.fromEntries(["uMvp", "uStart", "uEnd", "uViewport", "uWidth"]
+      .map(name => [name, gl.getUniformLocation(this.progVector, name)]));
     this.probePointVao = gl.createVertexArray()!;
     this.probePointPos = gl.createBuffer()!;
-    this.probePointCol = gl.createBuffer()!;
     this.initWireframe();
     this.initPointVao();
-    this.initProbeVao(this.probeLineVao, this.probeLinePos, this.probeLineCol);
-    this.initProbeVao(this.probePointVao, this.probePointPos, this.probePointCol);
+    gl.bindVertexArray(this.probePointVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.probePointPos);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+    gl.bindVertexArray(null);
     this.uploadPoints(new Float32Array(3), new Float32Array(3));
     // 点与线有前后关系，必须开深度测试，否则后画的点会无条件盖住前面的线。
     gl.enable(gl.DEPTH_TEST);
@@ -414,7 +450,9 @@ export class LutCubeView {
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      throw new Error(gl.getShaderInfoLog(shader) || "shader compile failed");
+      const message = gl.getShaderInfoLog(shader) || "shader compile failed";
+      gl.deleteShader(shader);
+      throw new Error(message);
     }
     return shader;
   }
@@ -422,13 +460,27 @@ export class LutCubeView {
   private createProgram(vs: string, fs: string): WebGLProgram {
     const gl = this.gl;
     const program = gl.createProgram()!;
-    gl.attachShader(program, this.createShader(gl.VERTEX_SHADER, vs));
-    gl.attachShader(program, this.createShader(gl.FRAGMENT_SHADER, fs));
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(program) || "link failed");
+    let vertex: WebGLShader | null = null;
+    let fragment: WebGLShader | null = null;
+    let linked = false;
+    try {
+      vertex = this.createShader(gl.VERTEX_SHADER, vs);
+      fragment = this.createShader(gl.FRAGMENT_SHADER, fs);
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program) || "link failed");
+      }
+      gl.detachShader(program, vertex);
+      gl.detachShader(program, fragment);
+      linked = true;
+      return program;
+    } finally {
+      if (!linked) gl.deleteProgram(program);
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
     }
-    return program;
   }
 
   private initWireframe(): void {
@@ -436,13 +488,13 @@ export class LutCubeView {
     this.lineCount = positions.length / 3;
     const gl = this.gl;
     gl.bindVertexArray(this.lineVao);
-    const pbo = gl.createBuffer()!;
-    gl.bindBuffer(gl.ARRAY_BUFFER, pbo);
+    this.linePosBuf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.linePosBuf);
     gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-    const cbo = gl.createBuffer()!;
-    gl.bindBuffer(gl.ARRAY_BUFFER, cbo);
+    this.lineColorBuf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.lineColorBuf);
     gl.bufferData(gl.ARRAY_BUFFER, colors, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(1);
     gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
@@ -463,20 +515,6 @@ export class LutCubeView {
     gl.bindVertexArray(null);
   }
 
-  private initProbeVao(vao: WebGLVertexArrayObject, pos: WebGLBuffer, col: WebGLBuffer): void {
-    const gl = this.gl;
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, pos);
-    gl.bufferData(gl.ARRAY_BUFFER, 24, gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-    gl.bindBuffer(gl.ARRAY_BUFFER, col);
-    gl.bufferData(gl.ARRAY_BUFFER, 24, gl.DYNAMIC_DRAW);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
-    gl.bindVertexArray(null);
-  }
-
   /**
    * 标注一个取样点：src 为原色（立方体中的输入位置），mapped 为 LUT 输出位置。
    * 传 null 清除标注。
@@ -487,20 +525,12 @@ export class LutCubeView {
       return;
     }
     const gl = this.gl;
-    const pos = new Float32Array([
+    this.probePositions.set([
       src[0] - 0.5, src[1] - 0.5, src[2] - 0.5,
       mapped[0] - 0.5, mapped[1] - 0.5, mapped[2] - 0.5,
     ]);
-    const lineCol = new Float32Array([0.55, 0.4, 0.2, 1.0, 0.71, 0.32]);
-    const pointCol = new Float32Array([...src, ...mapped]);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.probeLinePos);
-    gl.bufferData(gl.ARRAY_BUFFER, pos, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.probeLineCol);
-    gl.bufferData(gl.ARRAY_BUFFER, lineCol, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.probePointPos);
-    gl.bufferData(gl.ARRAY_BUFFER, pos, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.probePointCol);
-    gl.bufferData(gl.ARRAY_BUFFER, pointCol, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, this.probePositions, gl.DYNAMIC_DRAW);
     this.probeActive = true;
   }
 
@@ -510,16 +540,23 @@ export class LutCubeView {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     // 标注始终画在最上层，不被点云遮挡
     gl.disable(gl.DEPTH_TEST);
-    gl.useProgram(this.progLines);
-    gl.uniformMatrix4fv(this.locLineMvp, false, mvp);
-    gl.bindVertexArray(this.probeLineVao);
-    gl.drawArrays(gl.LINES, 0, 2);
+    gl.useProgram(this.progVector);
+    const loc = this.vectorLoc;
+    gl.uniformMatrix4fv(loc.uMvp, false, mvp);
+    gl.uniform3fv(loc.uStart, this.probePositions, 0, 3);
+    gl.uniform3fv(loc.uEnd, this.probePositions, 3, 3);
+    gl.uniform2f(loc.uViewport, this.canvas.width, this.canvas.height);
+    gl.uniform1f(loc.uWidth, 3 * dpr);
+    gl.bindVertexArray(this.lineVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.useProgram(this.progMarker);
     gl.uniformMatrix4fv(this.locMarkerMvp, false, mvp);
     gl.bindVertexArray(this.probePointVao);
-    gl.uniform1f(this.locMarkerSize, 12 * dpr);
+    gl.uniform1i(this.locMarkerDestination, 0);
+    gl.uniform1f(this.locMarkerSize, 25 * dpr);
     gl.drawArrays(gl.POINTS, 0, 1);
-    gl.uniform1f(this.locMarkerSize, 20 * dpr);
+    gl.uniform1i(this.locMarkerDestination, 1);
+    gl.uniform1f(this.locMarkerSize, 18 * dpr);
     gl.drawArrays(gl.POINTS, 1, 1);
     gl.bindVertexArray(null);
     gl.enable(gl.DEPTH_TEST);
@@ -591,6 +628,7 @@ export class LutCubeView {
 
     gl.useProgram(this.progPoints);
     gl.uniformMatrix4fv(this.locPointMvp, false, mvp);
+    gl.uniform1f(this.locPointFocus, this.probeActive ? 0.6 : 1);
     gl.bindVertexArray(this.pointVao);
     gl.drawArrays(gl.POINTS, 0, this.pointCount);  // 每个顶点一个点精灵，片元里再裁成圆
     gl.bindVertexArray(null);
@@ -625,16 +663,17 @@ export class LutCubeView {
 
   private bindInteraction(): void {
     const canvas = this.canvas;
+    const { signal } = this.interaction;
     canvas.addEventListener("mousedown", (ev) => {
       if (ev.button !== 0) return;
       this.dragging = true;
       this.lastX = ev.clientX;
       this.lastY = ev.clientY;
       ev.preventDefault();
-    });
+    }, { signal });
     window.addEventListener("mouseup", () => {
       this.dragging = false;
-    });
+    }, { signal });
     window.addEventListener("mousemove", (ev) => {
       if (!this.dragging) return;
       const dx = ev.clientX - this.lastX;
@@ -643,19 +682,36 @@ export class LutCubeView {
       this.lastY = ev.clientY;
       this.yaw += dx * 0.008;
       this.pitch = Math.min(1.2, Math.max(-1.2, this.pitch + dy * 0.008));
-    });
+    }, { signal });
     canvas.addEventListener(
       "wheel",
       (ev) => {
         ev.preventDefault();
         this.distance = Math.min(6, Math.max(1.2, this.distance + ev.deltaY * 0.004));
       },
-      { passive: false },
+      { passive: false, signal },
     );
-    canvas.addEventListener("dblclick", () => this.resetView());
+    canvas.addEventListener("dblclick", () => this.resetView(), { signal });
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.interaction.abort();
     this.stopLoop();
+    const gl = this.gl;
+    gl.useProgram(null);
+    gl.deleteProgram(this.progLines);
+    gl.deleteProgram(this.progPoints);
+    gl.deleteProgram(this.progMarker);
+    gl.deleteProgram(this.progVector);
+    gl.deleteVertexArray(this.lineVao);
+    gl.deleteVertexArray(this.pointVao);
+    gl.deleteVertexArray(this.probePointVao);
+    gl.deleteBuffer(this.linePosBuf);
+    gl.deleteBuffer(this.lineColorBuf);
+    gl.deleteBuffer(this.pointPosBuf);
+    gl.deleteBuffer(this.pointColBuf);
+    gl.deleteBuffer(this.probePointPos);
   }
 }

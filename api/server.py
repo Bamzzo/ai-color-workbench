@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
 import tempfile
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -20,7 +22,8 @@ from baker.color_transform import bake_lut
 from baker.cube_reader import CubeError, load_cube
 from baker.params import ColorParams, ParamError, validate_params_document
 from app import histogram, image_io, paths, video_io
-from app.pipeline import RenderPipeline, RenderSnapshot
+from app.pipeline import EXTERNAL_CACHE, RenderPipeline, RenderSnapshot
+from app.post_fx import normalize_post_fx
 
 from . import envelope
 from .job_runner import JobRecord, JobStatus, create_job, get_job, run_job
@@ -71,6 +74,9 @@ class AiProposeBody(BaseModel):
     intent: str
     current_params: dict[str, Any] = Field(default_factory=dict)
     allow_offline_fallback: bool = True
+    image_stats: dict | None = None
+    image_data_url: str | None = None
+    post_fx: dict | None = None
 
 
 class LutBakeBody(BaseModel):
@@ -88,6 +94,8 @@ class ExportImageBody(BaseModel):
     params: dict[str, Any]
     strength: float = 1.0
     format: str = "PNG"
+    post_fx: dict | None = None
+    external_lut_id: str | None = None
 
 
 class ExportVideoBody(BaseModel):
@@ -125,6 +133,8 @@ def _proposal_dict(proposal: Proposal) -> dict[str, Any]:
         "source": proposal.source,
         "provider": proposal.provider,
         "model": proposal.model,
+        **({"image_context": proposal.image_context} if proposal.image_context else {}),
+        **({"post_fx": proposal.post_fx} if proposal.post_fx is not None else {}),
     }
 
 
@@ -160,16 +170,23 @@ def api_ai_propose(body: AiProposeBody) -> dict[str, Any]:
         current = ColorParams.from_dict(body.current_params)
     except ParamError as exc:
         return envelope.err(4003, exc.message)
+    try:
+        effects = normalize_post_fx(body.post_fx) if body.post_fx is not None else None
+    except ValueError as exc:
+        return envelope.err(4003, str(exc))
+    fx_args = {"post_fx": effects} if effects is not None else {}
 
     try:
         provider = build_provider(load_config())
-        proposal = provider.generate(intent, current)
+        proposal = provider.generate(
+            intent, current, image_stats=body.image_stats, image_data_url=body.image_data_url, **fx_args
+        )
         return envelope.ok(_proposal_dict(proposal))
     except AIError as exc:
         if not body.allow_offline_fallback:
             return envelope.err(4004, exc.message)
         try:
-            proposal = OfflineProvider().generate(intent, current)
+            proposal = OfflineProvider().generate(intent, current, **fx_args)
             return envelope.ok(_proposal_dict(proposal))
         except Exception as offline_exc:
             return envelope.err(4005, str(offline_exc))
@@ -200,14 +217,17 @@ async def api_lut_upload_cube(file: UploadFile = File(...)) -> dict[str, Any]:
         data = await file.read()
     except Exception as exc:
         return envelope.err(4021, f"读取失败: {exc}")
-    with tempfile.NamedTemporaryFile(suffix=".cube", delete=False) as tmp:
+    EXTERNAL_CACHE.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(suffix=".cube", dir=EXTERNAL_CACHE, delete=False) as tmp:
         tmp.write(data)
         temp_path = Path(tmp.name)
     try:
         lut = load_cube(temp_path)
+        temp_path.replace(EXTERNAL_CACHE / f"{lut.sha256}.cube")
     except CubeError as exc:
-        temp_path.unlink(missing_ok=True)
         return envelope.err(4022, exc.message)
+    except OSError:
+        return envelope.err(4022, "无法缓存外部 LUT")
     finally:
         if temp_path.exists():
             temp_path.unlink(missing_ok=True)
@@ -321,10 +341,22 @@ def _build_snapshot(
 
 @app.post("/api/export/image")
 def api_export_image(body: ExportImageBody) -> dict[str, Any]:
+    try:
+        effects = normalize_post_fx(body.post_fx) if body.post_fx is not None else None
+    except ValueError as exc:
+        return envelope.err(4052, str(exc))
     snapshot, error = _build_snapshot(body.media_id, body.params, body.strength)
     if error:
         return envelope.err(4050, error)
     assert snapshot is not None
+    if body.external_lut_id is not None:
+        if not re.fullmatch(r"[0-9a-f]{64}", body.external_lut_id):
+            return envelope.err(4053, "外部 LUT 标识无效")
+        try:
+            lut = load_cube(EXTERNAL_CACHE / f"{body.external_lut_id}.cube")
+        except CubeError:
+            return envelope.err(4053, "外部 LUT 已失效，请重新导入 .cube")
+        snapshot = replace(snapshot, mode="external_lut", external_lut=lut)
     fmt = body.format.upper()
     if fmt not in ("PNG", "JPEG", "JPG"):
         return envelope.err(4051, "format 仅支持 PNG 或 JPEG")
@@ -336,7 +368,9 @@ def api_export_image(body: ExportImageBody) -> dict[str, Any]:
 
     def task(report) -> dict[str, Any]:
         report(0.1)
-        result = get_pipeline().export_image(snapshot, target, fmt)
+        result = get_pipeline().export_image(
+            snapshot, target, fmt, **({"post_fx": effects} if effects is not None else {}),
+        )
         report(1.0)
         return {
             "path": str(result.path),
@@ -385,16 +419,19 @@ def api_export_video(body: ExportVideoBody) -> dict[str, Any]:
     def task(report) -> dict[str, Any]:
         report(0.05)
         cube = out_dir / "export.cube"
-        pipeline.export_lut(snapshot, cube)
-        report(0.2)
-        out = video_io.export_graded(
-            info.path,
-            cube,
-            target,
-            info=info,
-            on_progress=lambda p: report(0.2 + 0.75 * p),
-        )
-        cube.unlink(missing_ok=True)
+        try:
+            pipeline.export_lut(snapshot, cube)
+            report(0.2)
+            out = video_io.export_graded(
+                info.path,
+                cube,
+                target,
+                info=info,
+                on_progress=lambda p: report(0.2 + 0.75 * p),
+            )
+        finally:
+            cube.unlink(missing_ok=True)
+            cube.with_suffix(".cube.strength.json").unlink(missing_ok=True)
         report(1.0)
         return {"path": str(out)}
 
@@ -480,7 +517,8 @@ def api_export_lut(body: ExportLutBody) -> dict[str, Any]:
         return {
             "path": str(result.path),
             "detail": result.detail,
-            "warning": result.warning,
+            # 浏览器下载单独的 .cube。诊断 sidecar 留在后端，不承诺随文件下载。
+            "warning": result.warning.split("；已附", 1)[0] if result.warning else "",
         }
 
     run_job(job_id, task)
@@ -498,7 +536,7 @@ def api_job_status(job_id: str) -> dict[str, Any]:
         "status": record.status.value,
         "progress": record.progress,
         "message": record.message,
-        "result_path": record.result_path,
+        "result_path": Path(record.result_path).name if record.result_path else None,
         "error": record.error,
         "detail": record.detail,
     }
@@ -534,8 +572,9 @@ async def ws_job(websocket: WebSocket, job_id: str) -> None:
                     {
                         "status": record.status.value,
                         "progress": record.progress,
-                        "result_path": record.result_path,
+                        "result_path": Path(record.result_path).name if record.result_path else None,
                         "error": record.error,
+                        "detail": record.detail,
                     }
                 )
             )

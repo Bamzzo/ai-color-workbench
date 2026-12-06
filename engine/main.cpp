@@ -51,6 +51,7 @@ struct Request {
     fs::path lut_path;
     fs::path output_rgba;
     double strength = 1.0;
+    PostFxParams post_fx;
 };
 
 // 写回响应 JSON 用的结果。ok 为假时 code/message/stage 描述失败发生在哪一步。
@@ -193,6 +194,21 @@ bool parseRequest(const jsonlite::Object& obj, Request& out,
         out.strength = strength->number;
     }
 
+    struct FxField { const char* key; float& target; double maximum; };
+    for (const FxField& field : {
+             FxField{"bloom", out.post_fx.bloom, 1.0},
+             FxField{"cel_bands", out.post_fx.cel_bands, 100.0},
+             FxField{"cel_edge", out.post_fx.cel_edge, 100.0},
+             FxField{"aberration", out.post_fx.aberration, 100.0},
+             FxField{"vignette", out.post_fx.vignette, 100.0}}) {
+        if (const auto* value = obj.find(field.key)) {
+            if (value->type != jsonlite::Value::Type::Number || !std::isfinite(value->number)) {
+                error = std::string("post effect must be a finite number: ") + field.key;
+                return false;
+            }
+            field.target = static_cast<float>(std::clamp(value->number, 0.0, field.maximum));
+        }
+    }
     for (const fs::path* p : {&out.input_rgba, &out.lut_path, &out.output_rgba}) {
         if (!p->is_absolute()) {
             error = "all paths must be absolute";
@@ -523,7 +539,7 @@ int wmain(int argc, wchar_t** argv) {
                 GlRenderer* rendererPtr = new GlRenderer();
                 GlRenderer& renderer = *rendererPtr;
                 std::string glError;
-                if (!renderer.init(toUtf8(shaderDir), glError)) {
+                if (!renderer.init(toUtf8(shaderDir), glError, request.post_fx.active())) {
                     std::printf("GL %s\n", renderer.glInfo().c_str());
                     result.ok = false;
                     result.code = "GPU_INIT_FAILED";
@@ -539,7 +555,7 @@ int wmain(int argc, wchar_t** argv) {
                     // 闭环的 GPU 一步：原图与 LUT 已在 CPU 内存，由此进入离屏管线。
                     const bool rendered = renderer.render(
                         input, lut, static_cast<float>(request.strength), output,
-                        renderError);
+                        renderError, request.post_fx);
                     const auto stopped = std::chrono::steady_clock::now();
                     result.render_readback_ms =
                         std::chrono::duration<double, std::milli>(stopped - started)

@@ -1,4 +1,5 @@
 import type { ColorParams, ParamKey } from "../core/params";
+import type { TaEffects } from "../core/state_store";
 import {
   BIPOLAR_KEYS,
   PARAM_GROUPS,
@@ -186,6 +187,51 @@ export class ParamPanel {
       fill.style.width = `${t * 100}%`;
     }
   }
+}
+
+export function buildTaPanel(
+  container: HTMLElement,
+  onChange: (key: keyof TaEffects, value: number, commit: boolean) => void,
+): (values: TaEffects) => void {
+  const details = document.createElement("details");
+  details.className = "param-group ta-panel";
+  const title = document.createElement("summary");
+  title.textContent = "TA 屏幕空间后处理";
+  const note = document.createElement("p");
+  note.className = "ta-note";
+  note.textContent = "用于实时预览与静图导出";
+  details.append(title, note);
+  container.append(details);
+
+  const effects = [
+    ["celBands", "三渲二色阶", "cel_bands"],
+    ["celEdge", "三渲二边缘描边", "cel_edge"],
+    ["aberration", "镜头色散", "aberration"],
+    ["vignette", "物理暗角", "vignette"],
+  ] as const;
+  const controls = effects.map(([key, name, field]) => {
+    const row = document.createElement("label");
+    row.className = "ta-row";
+    row.dataset.fx = field;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = "0";
+    input.max = "100";
+    input.value = "0";
+    input.setAttribute("aria-label", name);
+    const value = document.createElement("output");
+    row.append(name, input, value);
+    details.append(row);
+    input.addEventListener("input", () => onChange(key, input.valueAsNumber, false));
+    input.addEventListener("change", () => onChange(key, input.valueAsNumber, true));
+    return { key, input, value };
+  });
+  return (values) => {
+    for (const { key, input, value } of controls) {
+      input.value = String(values[key]);
+      value.textContent = input.value;
+    }
+  };
 }
 
 function clamp(key: ParamKey, v: number): number {

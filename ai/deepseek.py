@@ -1,7 +1,10 @@
-"""DeepSeek Chat Completions adapter with strict local validation."""
+"""OpenAI-compatible Chat Completions adapter with strict local validation."""
 
 from __future__ import annotations
 
+import base64
+import binascii
+import io
 import json
 import logging
 import random
@@ -10,18 +13,49 @@ import time
 import uuid
 
 import httpx
+from PIL import Image
 
 from baker.params import (
     ColorParams,
     ParamError,
-    parse_params_text,
+    strict_json_loads,
+    validate_params_document,
 )
 
-from .prompts import MAX_INTENT_CHARS, SYSTEM_PROMPT, build_user_message
+from app.post_fx import normalize_post_fx
+from .post_fx_intent import requested_effects
+from .prompts import MAX_INTENT_CHARS, POST_FX_GUIDE, SYSTEM_PROMPT, build_user_message, format_image_stats
 from .provider import AIError, AIConfig, Proposal, summary_from_params
 
 LOGGER = logging.getLogger("ai_color.ai")
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_IMAGE_URL_CHARS = 30 * 1024
+JPEG_DATA_PREFIX = "data:image/jpeg;base64,"
+
+
+def _thumbnail_url(value: str | None) -> str | None:
+    if not value or len(value) > MAX_IMAGE_URL_CHARS or not value.startswith(JPEG_DATA_PREFIX):
+        return None
+    try:
+        raw = base64.b64decode(value[len(JPEG_DATA_PREFIX):], validate=True)
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.format == "JPEG" and max(image.size) <= 256:
+                image.load()
+                return value
+    except (binascii.Error, OSError, ValueError, Image.DecompressionBombError):
+        pass
+    return None
+
+
+class _ImageUnsupported(Exception):
+    pass
+
+
+def _image_unsupported(detail: str) -> bool:
+    detail = detail.lower()
+    image_field = any(word in detail for word in ("image", "vision", "modal", "content", "图像", "图片"))
+    rejected = any(word in detail for word in ("support", "invalid", "format", "string", "expected", "不支持", "无效"))
+    return image_field and rejected
 
 
 class _Retryable(Exception):
@@ -44,6 +78,7 @@ class DeepSeekProvider:
 
     def __init__(self, config: AIConfig, transport: httpx.BaseTransport | None = None) -> None:
         self.config = config
+        self.name = config.provider
         self.model = config.model
         # Dependency injection for fault-injection tests.
         self._transport = transport
@@ -53,6 +88,10 @@ class DeepSeekProvider:
         intent: str,
         current_params: ColorParams,
         cancel_event: threading.Event | None = None,
+        *,
+        image_stats: dict | None = None,
+        image_data_url: str | None = None,
+        post_fx: dict | None = None,
     ) -> Proposal:
         request_id = uuid.uuid4().hex[:10]
         intent = (intent or "").strip()[:MAX_INTENT_CHARS]
@@ -62,13 +101,30 @@ class DeepSeekProvider:
             raise AIError("CANCELLED", "请求已取消")
 
         deadline = time.monotonic() + self.config.total_timeout_seconds
-        base_messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+        stats_text = format_image_stats(image_stats)
+        current_fx = normalize_post_fx(post_fx)
+        requested, disabled = requested_effects(intent, current_fx)
+        with_fx = post_fx is not None or bool(requested)
+        user_text = build_user_message(intent, current_params, stats_text)
+        if with_fx:
+            user_text += "\n当前 post_fx：" + json.dumps(current_fx)
+        image_url = _thumbnail_url(image_data_url) if self.config.multimodal else None
+        text_messages = [
+            {"role": "system", "content": SYSTEM_PROMPT + (POST_FX_GUIDE if with_fx else "")},
             {
                 "role": "user",
-                "content": build_user_message(intent, current_params),
+                "content": user_text,
             },
         ]
+        base_messages: list[dict] = text_messages
+        if image_url:
+            base_messages = [text_messages[0], {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_text + "\n请结合附图判断场景与光线。"},
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            }]
         messages = list(base_messages)
         max_attempts = 1 + self.config.max_retries
         attempt = 0
@@ -84,13 +140,20 @@ class DeepSeekProvider:
 
             started = time.monotonic()
             try:
-                content = self._post(messages, remaining, request_id)
+                content = self._post(messages, remaining, request_id, bool(image_url))
+            except _ImageUnsupported:
+                image_url = None
+                base_messages = text_messages
+                messages = list(base_messages)
+                # Compatibility fallback gets one text attempt even with retries disabled.
+                max_attempts = max(max_attempts, attempt + 1)
+                continue
             except _Retryable as exc:
                 elapsed = (time.monotonic() - started) * 1000.0
                 LOGGER.info(
                     "request_id=%s provider=%s model=%s attempt=%d elapsed_ms=%.1f code=%s",
                     request_id,
-                    "deepseek",
+                    self.name,
                     self.model,
                     attempt,
                     elapsed,
@@ -102,13 +165,14 @@ class DeepSeekProvider:
                 continue
 
             try:
-                params = self._parse(content)
+                params, proposed_fx = self._parse(content)
             except AIError as exc:
                 if exc.code != "AI_SCHEMA":
                     raise
                 LOGGER.info(
-                    "request_id=%s provider=deepseek attempt=%d validation=%s",
+                    "request_id=%s provider=%s attempt=%d validation=%s",
                     request_id,
+                    self.name,
                     attempt,
                     exc.code,
                 )
@@ -125,27 +189,40 @@ class DeepSeekProvider:
                 continue
 
             LOGGER.info(
-                "request_id=%s provider=deepseek attempt=%d elapsed_ms=%.1f code=OK",
+                "request_id=%s provider=%s attempt=%d elapsed_ms=%.1f code=OK",
                 request_id,
+                self.name,
                 attempt,
                 (time.monotonic() - started) * 1000.0,
             )
+            # An online proposal can change only the effects explicitly requested.
+            next_fx = dict(current_fx)
+            for key in requested:
+                if key in disabled:
+                    next_fx[key] = 0.0
+                elif isinstance(proposed_fx, dict) and key in proposed_fx:
+                    next_fx[key] = normalize_post_fx({key: proposed_fx[key]}, current_fx, strict=False)[key]
+                else:
+                    next_fx[key] = requested[key]
             return Proposal(
                 params=params,
                 summary=summary_from_params(params),
                 source="ai",
-                provider="deepseek",
+                provider=self.name,
                 model=self.model,
+                image_context="vision" if image_url else "stats" if stats_text else None,
+                post_fx=next_fx if with_fx else None,
             )
 
         raise AIError("AI_SCHEMA", "模型输出未通过校验")
 
-    def _parse(self, content: str) -> ColorParams:
+    def _parse(self, content: str) -> tuple[ColorParams, object]:
         if not content or not content.strip():
             raise AIError("AI_SCHEMA", "模型返回空内容")
         try:
-            document = parse_params_text(content.strip())
-            return ColorParams.from_dict(document)
+            document = strict_json_loads(content.strip())
+            effects = document.pop("post_fx", None) if isinstance(document, dict) else None
+            return ColorParams.from_dict(validate_params_document(document)), effects
         except ParamError as exc:
             raise AIError("AI_SCHEMA", exc.message) from exc
         except (ValueError, TypeError) as exc:
@@ -158,7 +235,7 @@ class DeepSeekProvider:
             time.sleep(delay)
 
     def _post(
-        self, messages: list[dict[str, str]], remaining: float, request_id: str
+        self, messages: list[dict], remaining: float, request_id: str, with_image: bool
     ) -> str:
         cfg = self.config
         read_timeout = max(1.0, min(cfg.timeout_seconds, remaining))
@@ -175,7 +252,7 @@ class DeepSeekProvider:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        payload = {
+        payload: dict = {
             "model": cfg.model,
             "messages": messages,
             "response_format": {"type": "json_object"},
@@ -183,6 +260,12 @@ class DeepSeekProvider:
             "max_tokens": 1200,
             "stream": False,
         }
+        if cfg.provider == "minimax":
+            # MiniMax's documented Chat Completions schema uses a completion
+            # budget that includes thinking. The JSON contract is checked locally.
+            for key in ("response_format", "max_tokens", "temperature"):
+                payload.pop(key)
+            payload.update(max_completion_tokens=4096, reasoning_effort="low")
         url = cfg.base_url + "/chat/completions"
         try:
             with httpx.Client(
@@ -198,7 +281,13 @@ class DeepSeekProvider:
                             snippet += chunk
                             if len(snippet) >= 2048:
                                 break
-                        raise self._status_error(response.status_code, snippet)
+                        status = response.status_code
+                        if with_image and (
+                            status == 415 or status in (400, 422)
+                            and _image_unsupported(snippet.decode("utf-8", errors="replace"))
+                        ):
+                            raise _ImageUnsupported()
+                        raise self._status_error(status, b"" if with_image else snippet)
 
                     body = bytearray()
                     for chunk in response.iter_bytes():
@@ -218,6 +307,12 @@ class DeepSeekProvider:
             data = json.loads(bytes(body).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise AIError("AI_SCHEMA", "模型响应不是合法 JSON") from exc
+        if cfg.provider == "minimax" and isinstance(data, dict):
+            status = data.get("base_resp")
+            if isinstance(status, dict) and status.get("status_code") not in (None, 0):
+                if with_image and _image_unsupported(str(status.get("status_msg", ""))):
+                    raise _ImageUnsupported()
+                raise AIError("AI_NETWORK", f"MiniMax 请求失败（状态码 {status['status_code']}）")
         try:
             content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:

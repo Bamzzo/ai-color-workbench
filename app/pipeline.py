@@ -130,7 +130,8 @@ class RenderPipeline:
 
     # ----- render operations ----------------------------------------
     def render_preview(
-        self, snapshot: RenderSnapshot, cancel_event: threading.Event | None = None
+        self, snapshot: RenderSnapshot, cancel_event: threading.Event | None = None,
+        *, post_fx: dict | None = None,
     ) -> PreviewResult:
         import time
 
@@ -144,6 +145,7 @@ class RenderPipeline:
             document_id=snapshot.document_id,
             revision=snapshot.revision,
             cancel_event=cancel_event,
+            **({"post_fx": post_fx} if post_fx is not None else {}),
         )
         return PreviewResult(
             image=outcome.image,
@@ -160,6 +162,8 @@ class RenderPipeline:
         fmt: str,
         quality: int = 95,
         cancel_event: threading.Event | None = None,
+        *,
+        post_fx: dict | None = None,
     ) -> ExportResult:
         import time
 
@@ -179,6 +183,7 @@ class RenderPipeline:
             revision=snapshot.revision,
             cancel_event=cancel_event,
             timeout=120.0,
+            **({"post_fx": post_fx} if post_fx is not None else {}),
         )
         if outcome.image.size != (snapshot.source.width, snapshot.source.height):
             raise image_io.ImageError(

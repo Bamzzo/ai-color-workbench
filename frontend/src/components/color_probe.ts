@@ -47,6 +47,7 @@ export class ColorProbe {
   private pixelCanvas: HTMLCanvasElement;
   private pixelCtx: CanvasRenderingContext2D | null;
   onUnpin: (() => void) | null = null;
+  onOpenCube: (() => void) | null = null;
 
   constructor(stage: HTMLElement) {
     this.stage = stage;
@@ -80,11 +81,12 @@ export class ColorProbe {
     }
   }
 
-  showAt(clientX: number, clientY: number, src: Vec3, graded: Vec3): void {
+  showAt(clientX: number, clientY: number, src: Vec3, graded: Vec3, distance: number | null): void {
     this.tip.innerHTML = `
       <div class="probe-row"><span class="probe-swatch" style="background:${rgbCss(src)}"></span><span class="probe-k">原图</span><span class="probe-v">${rgbText(src)}</span></div>
       <div class="probe-row"><span class="probe-swatch" style="background:${rgbCss(graded)}"></span><span class="probe-k">调色后</span><span class="probe-v">${rgbText(graded)}</span></div>
-      <div class="probe-foot">Shift+点击 钉住取样点 · 不含晕光</div>`;
+      ${distance === null ? "" : `<strong class="probe-distance">偏移量 ΔRGB：${distance.toFixed(3)}</strong>`}
+      <div class="probe-foot">Shift + 点击钉住 · 取色不含后处理</div>`;
     this.tip.hidden = false;
     const rect = this.stage.getBoundingClientRect();
     const tw = this.tip.offsetWidth;
@@ -100,21 +102,24 @@ export class ColorProbe {
     this.tip.hidden = true;
   }
 
-  setPinned(info: { src: Vec3; graded: Vec3 } | null): void {
+  setPinned(info: { src: Vec3; mapped: Vec3; cube: boolean } | null): void {
     if (!info) {
       this.pinBar.hidden = true;
       return;
     }
+    const delta = info.mapped.map((value, i) => value - info.src[i]);
     this.pinBar.innerHTML = `
-      <span class="probe-pin-label">已钉住取样点</span>
+      <span class="probe-pin-label">已钉住</span>
       <span class="probe-swatch" style="background:${rgbCss(info.src)}"></span>
       <span class="probe-v">${rgbText(info.src)}</span>
       <span class="probe-arrow">→</span>
-      <span class="probe-swatch" style="background:${rgbCss(info.graded)}"></span>
-      <span class="probe-v">${rgbText(info.graded)}</span>
-      <span class="probe-pin-hint">在「3D 色彩立方体」中标注位置 · Esc 取消</span>
-      <button type="button" class="probe-pin-close" title="取消钉住" aria-label="取消钉住">×</button>`;
+      <span class="probe-swatch" style="background:${rgbCss(info.mapped)}"></span>
+      <span class="probe-v">${rgbText(info.mapped)}</span>
+      ${info.cube ? `<span class="probe-distance">ΔRGB ${Math.hypot(...delta).toFixed(3)}</span>`
+        : '<button type="button" class="probe-open-cube">在 3D 立方体中查看</button>'}
+      <button type="button" class="probe-pin-close" aria-label="取消钉住">取消 (Esc)</button>`;
     this.pinBar.querySelector(".probe-pin-close")?.addEventListener("click", () => this.onUnpin?.());
+    this.pinBar.querySelector(".probe-open-cube")?.addEventListener("click", () => this.onOpenCube?.());
     this.pinBar.hidden = false;
   }
 }

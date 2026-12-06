@@ -1544,3 +1544,196 @@ body {
   font-size: var(--fs-sm);
   letter-spacing: 0.04em;
 }
+.scope-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-bottom: 8px;
+}
+
+.scope-tabs button {
+  padding: 3px 1px;
+  border: 0;
+  border-bottom: 1px solid transparent;
+  color: var(--text-muted);
+  background: transparent;
+  font: inherit;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.scope-tabs button[aria-pressed="true"] {
+  color: var(--text-primary);
+  border-bottom-color: #f59e0b;
+}
+
+.ai-diagnosis {
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.ta-panel {
+  margin-top: 10px;
+}
+
+.ta-note {
+  margin: 6px 10px;
+  color: var(--text-dim);
+  font-size: var(--fs-xs);
+}
+
+.ta-row {
+  display: grid;
+  grid-template-columns: 7.5em minmax(0, 1fr) 3ch;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.ta-row input {
+  width: 100%;
+  margin: 0;
+  accent-color: #f59e0b;
+}
+
+.ta-row output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.atlas-canvas {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  cursor: crosshair;
+  filter: none;
+  touch-action: none;
+}
+
+.cube-controls,
+.heat-legend,
+.atlas-probe {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8;
+  max-width: calc(100% - 24px);
+  color: var(--text-primary);
+  background: var(--bg-card);
+  border-radius: 8px;
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.cube-controls {
+  top: 54px;
+  padding: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  width: max-content;
+}
+
+.cube-controls select {
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  background: #29292e;
+  font: inherit;
+}
+
+.heat-legend {
+  top: 54px;
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.heat-legend i {
+  position: relative;
+  width: clamp(28px, 9vw, 120px);
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #0a1445, #00d6f7, #2ede5e, #ffe624, #ff242e);
+}
+
+.heat-legend select {
+  pointer-events: auto;
+  color: inherit;
+  background: var(--bg-groove);
+  font: inherit;
+  border: 0;
+  border-radius: 4px;
+}
+
+.heat-legend b {
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  width: 1px;
+  background: var(--text-primary);
+  box-shadow: 0 0 0 1px var(--bg-groove);
+}
+
+.probe-pin-bar {
+  flex-wrap: wrap;
+  border-radius: var(--radius-md);
+}
+
+.probe-distance {
+  color: #f59e0b;
+  font-variant-numeric: tabular-nums;
+}
+
+.probe-open-cube,
+.probe-pin-close {
+  width: auto;
+  height: auto;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--layer-2);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.probe-open-cube { color: #f59e0b; }
+
+.ta-row.ai-changed,
+.dock-bloom.ai-changed {
+  border-radius: var(--radius-sm);
+  background: var(--amber-soft);
+  color: var(--amber-bright);
+}
+
+.atlas-probe {
+  bottom: 63px;
+  padding: 6px 10px;
+  width: max-content;
+  white-space: pre-line;
+  font-family: var(--font-mono);
+  pointer-events: none;
+}
+
+.atlas-probe.is-hovering {
+  bottom: auto;
+  transform: none;
+}
+
+.atlas-canvas[hidden],
+.atlas-probe[hidden],
+.cube-controls[hidden],
+.heat-legend[hidden],
+.is-atlas-mode .probe-pin-bar {
+  display: none;
+}

@@ -1,4 +1,5 @@
-import { defineConfig, loadEnv } from "vite";
+import { fileURLToPath } from "node:url";
+import { defineConfig, loadEnv, searchForWorkspaceRoot } from "vite";
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
@@ -7,6 +8,7 @@ export default defineConfig(({ mode }) => {
   return {
     server: {
       port: 5173,
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()), fileURLToPath(new URL("../shaders", import.meta.url))] },
       proxy: {
         "/api": {
           target: apiTarget,

@@ -5,7 +5,7 @@ export interface HudCallbacks {
   onZoomOut: () => void;
   onFit: () => void;
   onStrength: (value: number, commit: boolean) => void;
-  onBloom: (value: number) => void;
+  onBloom: (value: number, commit: boolean) => void;
   onReset: () => void;
 }
 
@@ -109,12 +109,14 @@ export class ViewportHud {
     this.bloomInput.min = "0";
     this.bloomInput.max = "100";
     this.bloomInput.value = "0";
+    this.bloomInput.setAttribute("aria-label", "晕光");
     this.bloomInput.addEventListener("input", () => {
       const v = Number(this.bloomInput.value);
       this.bloomFill.style.width = `${v}%`;
       this.bloomValue.textContent = `${v}%`;
-      cb.onBloom(v / 100);
+      cb.onBloom(v / 100, false);
     });
+    this.bloomInput.addEventListener("change", () => cb.onBloom(this.bloomInput.valueAsNumber / 100, true));
     bloomTrack.append(this.bloomFill, this.bloomInput);
     this.bloomValue = document.createElement("span");
     this.bloomValue.className = "dock-value";
@@ -158,6 +160,10 @@ export class ViewportHud {
     this.bloomInput.value = String(pct);
     this.bloomFill.style.width = `${pct}%`;
     this.bloomValue.textContent = `${pct}%`;
+  }
+
+  highlightBloom(changed: boolean): void {
+    this.bloomInput.closest(".dock-bloom")?.classList.toggle("ai-changed", changed);
   }
 
   /** 3D 色彩立方体模式：隐藏 2D 专属强度/晕光滑块，保留视频区与重置。 */

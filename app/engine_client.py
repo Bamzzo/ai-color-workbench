@@ -14,6 +14,7 @@ from typing import Any
 from PIL import Image
 
 from . import image_io, paths
+from .post_fx import normalize_post_fx
 
 
 class EngineError(RuntimeError):
@@ -51,7 +52,9 @@ class EngineClient:
         cancel_event: threading.Event | None = None,
         timeout: float | None = None,
         keep_job_dir: bool = False,
+        post_fx: dict | None = None,
     ) -> RenderOutcome:
+        effects = normalize_post_fx(post_fx) if post_fx else {}
         job_dir = paths.new_job_dir()
         job_id = job_id or job_dir.name
         request_path = job_dir / "request.json"
@@ -68,6 +71,7 @@ class EngineClient:
             "lut_path": str(Path(lut_path).resolve()),
             "strength": round(float(strength), 6),
             "output_rgba": str(output_path.resolve()),
+            **effects,
         }
         try:
             request_path.write_text(

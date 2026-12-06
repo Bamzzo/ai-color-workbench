@@ -30,6 +30,8 @@ export class HistogramView {
   private animRaf = 0;
   private animStart = 0;
   private hasData = false;
+  private scope = false;
+  private chroma: Float32Array | null = null;
 
   constructor(container: HTMLElement) {
     this.wrap = document.createElement("div");
@@ -49,8 +51,16 @@ export class HistogramView {
     this.tag.textContent = text;
   }
 
+  setScope(enabled: boolean): void {
+    this.scope = enabled;
+    this.canvas.height = enabled ? 242 : 110;
+    this.tag.hidden = enabled;
+    this.paint(0);
+  }
+
   draw(bins: HistogramBins | null): void {
     if (!bins) return;
+    this.chroma = bins.chroma;
     for (const key of ["r", "g", "b", "luma"] as ChannelKey[]) {
       this.prev[key].set(this.buf[key]);
       this.target[key].set(bins[key]);
@@ -94,6 +104,10 @@ export class HistogramView {
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = "rgba(9, 9, 11, 0.55)";
     ctx.fillRect(0, 0, w, h);
+    if (this.scope) {
+      this.paintScope(ctx, w, h);
+      return;
+    }
 
     // 4×3 暗灰细刻度网格
     ctx.strokeStyle = "rgba(255, 255, 255, 0.055)";
@@ -163,5 +177,58 @@ export class HistogramView {
     ctx.stroke();
 
     ctx.globalCompositeOperation = "source-over";
+  }
+
+  private paintScope(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+    const cx = w / 2;
+    const cy = h / 2;
+    const radius = Math.min(w, h) / 2 - 19;
+    const scale = radius / Math.SQRT1_2;
+    const project = (cb: number, cr: number) => [cx + cb * scale, cy - cr * scale] as const;
+    ctx.strokeStyle = "rgba(255,255,255,0.15)";
+    ctx.lineWidth = 1;
+    for (const r of [0.5, 1]) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius * r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(cx - radius, cy);
+    ctx.lineTo(cx + radius, cy);
+    ctx.moveTo(cx, cy - radius);
+    ctx.lineTo(cx, cy + radius);
+    ctx.stroke();
+
+    const skin = 123 * Math.PI / 180;
+    const dx = radius * Math.cos(skin);
+    const dy = -radius * Math.sin(skin);
+    ctx.strokeStyle = "#f59e0b";
+    ctx.setLineDash([3, 4]);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + dx, cy + dy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = "10px system-ui";
+    ctx.fillStyle = "#f59e0b";
+    ctx.fillText("肤色参考", cx + dx - 22, cy + dy - 5);
+
+    const targets = [
+      ["R", 1, 0, 0, "#ff676a"], ["Yl", 1, 1, 0, "#e8d16a"], ["G", 0, 1, 0, "#75c78c"],
+      ["Cy", 0, 1, 1, "#60d4d5"], ["B", 0, 0, 1, "#6b9bff"], ["Mg", 1, 0, 1, "#d980d1"],
+    ] as const;
+    for (const [label, r, g, b, color] of targets) {
+      const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const [x, py] = project((b - y) / 1.8556, (r - y) / 1.5748);
+      ctx.strokeStyle = ctx.fillStyle = color;
+      ctx.strokeRect(x - 4, py - 4, 8, 8);
+      ctx.fillText(label, x + 7, py + 3);
+    }
+    if (!this.chroma) return;
+    ctx.fillStyle = "rgba(151,232,213,0.24)";
+    for (let i = 0; i < this.chroma.length; i += 2) {
+      const [x, y] = project(this.chroma[i], this.chroma[i + 1]);
+      ctx.fillRect(x, y, 1.5, 1.5);
+    }
   }
 }

@@ -3,11 +3,23 @@ import { PARAM_KEYS, clampParam, identityParams } from "./params";
 
 const MAX_HISTORY = 64;
 
-export type CompareMode = "preview" | "split" | "hold" | "lut3d";
+export type CompareMode = "preview" | "split" | "hold" | "heatmap" | "lut3d";
+
+export const DEFAULT_TA = { celBands: 0, celEdge: 0, aberration: 0, vignette: 0 };
+export type TaEffects = typeof DEFAULT_TA;
+export interface PostFx {
+  bloom: number;
+  cel_bands: number;
+  cel_edge: number;
+  aberration: number;
+  vignette: number;
+}
 
 export interface ColorSnapshot {
   params: ColorParams;
   strength: number;
+  bloom: number;
+  ta: TaEffects;
 }
 
 export type MediaInfo = {
@@ -27,6 +39,7 @@ export class StateStore {
   strength = 1;
   /** 光学晕光后处理强度，独立于 16 维 ColorParams */
   bloom = 0;
+  ta = { ...DEFAULT_TA };
   media: MediaInfo | null = null;
   compareMode: CompareMode = "preview";
   splitRatio = 0.5;
@@ -36,7 +49,7 @@ export class StateStore {
   lutSize = 33;
   externalLut = false;
 
-  private history: ColorSnapshot[] = [{ params: identityParams(), strength: 1 }];
+  private history: ColorSnapshot[] = [this.snapshot()];
   private historyIndex = 0;
 
   private listeners = new Set<Listener>();
@@ -56,6 +69,8 @@ export class StateStore {
     return {
       params: { ...this.params },
       strength: this.strength,
+      bloom: this.bloom,
+      ta: { ...this.ta },
     };
   }
 
@@ -64,7 +79,9 @@ export class StateStore {
     const cur = this.history[this.historyIndex];
     if (
       PARAM_KEYS.every((k) => cur.params[k] === snap.params[k]) &&
-      cur.strength === snap.strength
+      cur.strength === snap.strength &&
+      cur.bloom === snap.bloom &&
+      (Object.keys(DEFAULT_TA) as (keyof TaEffects)[]).every((key) => cur.ta[key] === snap.ta[key])
     ) {
       return;
     }
@@ -105,6 +122,8 @@ export class StateStore {
   private applySnapshot(snap: ColorSnapshot): void {
     this.params = { ...snap.params };
     this.strength = snap.strength;
+    this.bloom = snap.bloom;
+    this.ta = { ...snap.ta };
     this.emit();
   }
 
@@ -117,9 +136,18 @@ export class StateStore {
     this.emit();
   }
 
-  setParams(params: ColorParams): void {
+  setParams(params: ColorParams, effects?: PostFx): void {
     this.params = { ...params };
     this.externalLut = false;
+    if (effects) {
+      this.bloom = effects.bloom;
+      this.ta = {
+        celBands: effects.cel_bands,
+        celEdge: effects.cel_edge,
+        aberration: effects.aberration,
+        vignette: effects.vignette,
+      };
+    }
     this.pushHistory();
     this.emit();
   }
@@ -130,8 +158,25 @@ export class StateStore {
     this.emit();
   }
 
-  setBloom(value: number): void {
+  postFx(): PostFx {
+    return {
+      bloom: this.bloom,
+      cel_bands: this.ta.celBands,
+      cel_edge: this.ta.celEdge,
+      aberration: this.ta.aberration,
+      vignette: this.ta.vignette,
+    };
+  }
+
+  setBloom(value: number, commit = true): void {
     this.bloom = Math.min(1, Math.max(0, value));
+    if (commit) this.pushHistory();
+    this.emit();
+  }
+
+  setTa(key: keyof TaEffects, value: number, commit: boolean): void {
+    this.ta = { ...this.ta, [key]: Math.min(100, Math.max(0, value)) };
+    if (commit) this.pushHistory();
     this.emit();
   }
 
@@ -139,6 +184,8 @@ export class StateStore {
     this.params = identityParams();
     this.strength = 1;
     this.bloom = 0;
+    this.ta = { ...DEFAULT_TA };
+    this.externalLut = false;
     this.pushHistory();
     this.emit();
   }

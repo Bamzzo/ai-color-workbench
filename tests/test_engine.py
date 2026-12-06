@@ -69,6 +69,7 @@ class WorkerTestCase(unittest.TestCase):
         strength: float = 1.0,
         *,
         name: str = "input",
+        post_fx: dict | None = None,
     ):
         input_path = self.dir / f"{name}.rgba"
         image_io.write_rgba_bridge(input_path, Image.fromarray(array, "RGBA"))
@@ -78,12 +79,53 @@ class WorkerTestCase(unittest.TestCase):
             strength,
             document_id="doc-engine-test",
             revision=7,
+            post_fx=post_fx,
         )
 
     def _rgb_diff(self, actual: Image.Image, expected: np.ndarray) -> int:
         got = np.asarray(actual.convert("RGBA"), dtype=np.int16)
         want = expected.astype(np.int16)
         return int(np.max(np.abs(got[..., :3] - want[..., :3])))
+
+
+class PostFxTests(WorkerTestCase):
+    @staticmethod
+    def _sample() -> np.ndarray:
+        rgb = np.empty((101, 157, 4), dtype=np.uint8)
+        rgb[..., :3] = (45, 68, 108)
+        rgb[..., 3] = (np.arange(157) + 77) % 256
+        rgb[35:60, 68:89, :3] = (255, 255, 255)
+        rgb[11:32, 8:38, :3] = (184, 84, 61)
+        rgb[65:92, 104:151, :3] = (75, 166, 90)
+        return rgb
+
+    def test_post_fx_omitted_and_zero_are_pixel_identical(self) -> None:
+        samples = self._sample()
+        lut = self._write_lut("fx-zero.cube", 17, bake_lut(ColorParams(contrast=12), 17))
+        baseline = self._render(samples, lut).image
+        zero = self._render(samples, lut, post_fx={
+            "bloom": 0, "cel_bands": 0, "cel_edge": 0, "aberration": 0, "vignette": 0,
+        }).image
+        self.assertEqual(baseline.tobytes(), zero.tobytes())
+
+    def test_post_fx_individual_and_combined_keep_color_and_alpha(self) -> None:
+        source = self._sample()
+        lut = self._write_lut("fx-color.cube", 17, bake_lut(ColorParams.identity(), 17))
+        effects = {"bloom": 0.8, "cel_bands": 80, "cel_edge": 80, "aberration": 60, "vignette": 70}
+        for label, options in [*((k, {k: v}) for k, v in effects.items()), ("all", effects)]:
+            with self.subTest(effect=label):
+                got = np.asarray(self._render(source, lut, post_fx=options).image)
+                np.testing.assert_array_equal(got[..., 3], source[..., 3])
+                self.assertGreater(np.max(np.abs(got[..., :3].astype(int) - source[..., :3])), 2)
+                if label in {"cel_bands", "cel_edge", "all"}:
+                    self.assertGreater(float(np.std(got[18, 20, :3])), 20)
+                    self.assertGreater(float(np.std(got[45, 24, :3])), 15)
+                if label == "cel_edge":
+                    np.testing.assert_array_equal(got[18, 20], source[18, 20])
+                if label == "bloom":
+                    self.assertGreater(float(got[41, 64, :3].mean()), float(source[41, 64, :3].mean()) + 10)
+                if label == "vignette":
+                    self.assertLess(float(got[0, 0, :3].mean()), float(source[0, 0, :3].mean()) - 5)
 
 
 class SamplingTests(WorkerTestCase):

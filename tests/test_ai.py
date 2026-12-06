@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import os
 import tempfile
@@ -11,6 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 import httpx
+from fastapi.testclient import TestClient
+from PIL import Image
 
 from ai.deepseek import DeepSeekProvider
 from ai.offline import OfflineProvider
@@ -223,6 +227,151 @@ class DeepSeekTests(unittest.TestCase):
         with self.assertRaises(AIError) as ctx:
             provider.generate("   ", ColorParams.identity())
         self.assertEqual(ctx.exception.code, "AI_SCHEMA")
+
+
+class VisualAiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from api.server import app
+
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
+        thumbnail = io.BytesIO()
+        Image.new("RGB", (256, 128), (40, 60, 80)).save(thumbnail, "JPEG")
+        self.payload = {
+            "intent": "高光压一点",
+            "image_stats": {"mean_luma": 0.42, "highlight_clip_pct": 8.4, "rgb_ratio": [0.2, 0.3, 0.4]},
+            "image_data_url": "data:image/jpeg;base64," + base64.b64encode(thumbnail.getvalue()).decode(),
+        }
+
+    def _submit(self, fake: FakeTransport, *, multimodal: bool = True) -> dict:
+        config = AIConfig(
+            provider="minimax", base_url="https://api.minimax.io/v1",
+            model="MiniMax-M4", api_key="unit-test-key", max_retries=0, multimodal=multimodal,
+        )
+        provider = DeepSeekProvider(config, transport=fake.transport())
+        with mock.patch("api.server.build_provider", return_value=provider):
+            response = self.client.post("/api/ai/propose", json=self.payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["code"], 0)
+        return response.json()["data"]
+
+    def test_multimodal_api_sends_thumbnail_and_stats(self) -> None:
+        fake = FakeTransport([httpx.Response(200, json=_chat_response(json.dumps(_document())))])
+        result = self._submit(fake)
+        request = fake.requests[0]
+        self.assertEqual(str(request.url), "https://api.minimax.io/v1/chat/completions")
+        body = json.loads(request.read())
+        self.assertEqual(body["model"], "MiniMax-M4")
+        content = body["messages"][1]["content"]
+        self.assertIn("高光溢出 8.4%", content[0]["text"])
+        self.assertEqual(content[1], {"type": "image_url", "image_url": {"url": self.payload["image_data_url"]}})
+        self.assertEqual(result["image_context"], "vision")
+
+    def test_image_rejection_retries_once_as_text_with_stats(self) -> None:
+        for error in (
+            httpx.Response(400, json={"error": {"message": "image_url is not supported"}}),
+            httpx.Response(200, json={"base_resp": {"status_code": 2013, "status_msg": "image unsupported"}}),
+        ):
+            with self.subTest(status=error.status_code):
+                fake = FakeTransport([error, httpx.Response(200, json=_chat_response(json.dumps(_document())))])
+                result = self._submit(fake)
+                self.assertEqual(len(fake.requests), 2)
+                text = json.loads(fake.requests[1].read())["messages"][1]["content"]
+                self.assertIn("高光溢出 8.4%", text)
+                self.assertNotIn("base64", text)
+                self.assertEqual(result["image_context"], "stats")
+
+    def test_visual_opt_in_keeps_thumbnail_off_text_endpoint(self) -> None:
+        fake = FakeTransport([httpx.Response(200, json=_chat_response(json.dumps(_document())))])
+        result = self._submit(fake, multimodal=False)
+        text = json.loads(fake.requests[0].read())["messages"][1]["content"]
+        self.assertIn("高光溢出 8.4%", text)
+        self.assertNotIn("base64", text)
+        self.assertEqual(result["image_context"], "stats")
+
+    def test_offline_keeps_existing_rules_with_visual_keywords(self) -> None:
+        provider = OfflineProvider()
+        current = ColorParams.identity()
+        proposal = provider.generate(
+            self.payload["intent"], current,
+            image_stats=self.payload["image_stats"], image_data_url=self.payload["image_data_url"],
+        )
+        self.assertEqual(proposal, provider.generate(self.payload["intent"], current))
+        with mock.patch("api.server.build_provider", return_value=provider):
+            data = self.client.post("/api/ai/propose", json=self.payload).json()["data"]
+        self.assertEqual(data["provider"], "offline")
+        self.assertNotIn("image_context", data)
+
+
+class PostFxAiTests(unittest.TestCase):
+    def test_offline_only_changes_explicit_effects(self) -> None:
+        provider = OfflineProvider()
+        current = {"bloom": 0.2, "vignette": 65}
+        normal = provider.generate("胶片暖调，压低高光", ColorParams.identity(), post_fx=current)
+        self.assertEqual(normal.post_fx, {
+            "bloom": 0.2, "cel_bands": 0, "cel_edge": 0, "aberration": 0, "vignette": 65,
+        })
+        styled = provider.generate(
+            "三渲二色阶 180，描边 50，镜头色散 60，晕光 75%，关闭暗角",
+            ColorParams.identity(), post_fx=current,
+        )
+        self.assertEqual(styled.post_fx, {
+            "bloom": 0.75, "cel_bands": 100, "cel_edge": 50, "aberration": 60, "vignette": 0,
+        })
+        bands_only = provider.generate("三渲二色阶 80，保持晕光不变", ColorParams.identity(), post_fx=current)
+        self.assertEqual(bands_only.post_fx, {
+            "bloom": 0.2, "cel_bands": 80, "cel_edge": 0, "aberration": 0, "vignette": 65,
+        })
+
+    def test_toon_intent_enables_default_bloom_without_overriding_explicit_value(self) -> None:
+        provider = OfflineProvider()
+        proposal = provider.generate(
+            "动漫赛璐珞边缘描边",
+            ColorParams.identity(),
+            post_fx={"bloom": 0.0},
+        )
+        self.assertEqual(proposal.post_fx["cel_bands"], 60)
+        self.assertEqual(proposal.post_fx["cel_edge"], 45)
+        self.assertEqual(proposal.post_fx["bloom"], 0.25)
+
+        optical = provider.generate("赛博朋克带色散", ColorParams.identity(), post_fx={})
+        self.assertEqual(optical.post_fx["aberration"], 40)
+        self.assertEqual(optical.post_fx["vignette"], 45)
+
+        bands = provider.generate("三渲二色阶 80", ColorParams.identity(), post_fx={})
+        self.assertEqual(bands.post_fx["bloom"], 0)
+
+        explicit = provider.generate(
+            "三渲二，关闭晕光",
+            ColorParams.identity(),
+            post_fx={"bloom": 0.2},
+        )
+        self.assertEqual(explicit.post_fx["bloom"], 0.0)
+
+    def test_online_fx_is_clamped_and_cannot_activate_unrequested_effects(self) -> None:
+        reply = _document(temperature=12)
+        reply["post_fx"] = {"bloom": 2, "cel_bands": 140, "cel_edge": "invalid", "aberration": 80}
+        good = httpx.Response(200, json=_chat_response(json.dumps(reply)))
+        fake = FakeTransport([good, good])
+        provider = DeepSeekProvider(AIConfig(api_key="fixture"), transport=fake.transport())
+        from api.server import app
+
+        with mock.patch("api.server.build_provider", return_value=provider), TestClient(app) as client:
+            normal = client.post("/api/ai/propose", json={
+                "intent": "胶片暖调", "post_fx": {"vignette": 30},
+            }).json()["data"]
+            self.assertEqual(normal["post_fx"], {
+                "bloom": 0, "cel_bands": 0, "cel_edge": 0, "aberration": 0, "vignette": 30,
+            })
+            styled = client.post("/api/ai/propose", json={
+                "intent": "三渲二，增强光晕", "post_fx": {"cel_edge": 30, "vignette": 30},
+            }).json()["data"]
+            self.assertEqual(styled["post_fx"], {
+                "bloom": 1, "cel_bands": 100, "cel_edge": 30, "aberration": 0, "vignette": 30,
+            })
+            self.assertEqual(len(styled["params"]), 16)
+        messages = json.loads(fake.requests[0].read())["messages"]
+        self.assertIn("当前 post_fx", messages[1]["content"])
 
 
 class ConfigAndOfflineTests(unittest.TestCase):

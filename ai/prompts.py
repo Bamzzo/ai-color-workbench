@@ -9,6 +9,7 @@ push several sliders to +/-80, which produces clipped, garish results.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -137,8 +138,51 @@ STYLE_PRESETS: tuple[StylePreset, ...] = (
 )
 
 
+def format_image_stats(stats: dict[str, Any] | None) -> str:
+    if not stats:
+        return ""
+
+    def in_range(value: Any, limit: float) -> bool:
+        return type(value) in (int, float) and 0 <= value <= limit and math.isfinite(value)
+
+    fields = (
+        ("mean_luma", "均亮", 1),
+        ("dynamic_range", "P95–P5 亮度跨度", 1),
+        ("highlight_clip_pct", "高光溢出", 100),
+        ("shadow_clip_pct", "暗部死黑", 100),
+        ("mean_saturation", "平均饱和度", 1),
+    )
+    lines = []
+    for key, label, limit in fields:
+        value = stats.get(key)
+        if in_range(value, limit):
+            display = f"{value:.1f}%" if limit == 100 else f"{value:.3f}"
+            lines.append(f"{label} {display}")
+    rgb = stats.get("rgb_ratio")
+    if isinstance(rgb, (list, tuple)) and len(rgb) == 3 and all(in_range(v, 1) for v in rgb):
+        lines.append("RGB 通道均值 " + " / ".join(f"{v:.3f}" for v in rgb))
+    if not lines:
+        return ""
+    return (
+        "\n原图影调统计（未应用 LUT）："
+        + "，".join(lines)
+        + "。结合用户目标判断。高光已溢出时谨慎提高整体曝光，可优先调整阴影；"
+        "RGB 均值可辅助判断底色，但场景物体颜色也会影响均值。\n"
+    )
+
+
+POST_FX_GUIDE = """
+仅在用户明确要求空间后处理时，允许在同一个 JSON 的顶层加可选 post_fx，与 params 并列。
+post_fx 可只写需要修改的键：bloom（0–1）、cel_bands、cel_edge、aberration、vignette（其余 0–100）。
+普通调色如胶片暖调、通透日系、压低高光保留原有后处理。整体三渲二、动漫、卡通或赛璐珞风格可联动色阶、描边和轻微晕光；
+单独指定色阶或描边只调对应项。赛博朋克可联动色散和暗角；镜头色散或故障感可调 aberration；柔光、梦幻光晕可调 bloom；
+电影暗角、压四角可调 vignette。关闭或去除特效时，输出对应字段为 0。优先遵循用户给出的数值。
+画面诊断或图片内容不能代替用户的明确特效要求。params 仍须是完整 ColorParams v2。
+"""
+
+
 def build_user_message(
-    intent: str, current_params: ColorParams | dict[str, Any]
+    intent: str, current_params: ColorParams | dict[str, Any], image_context: str = ""
 ) -> str:
     """Compose the single user turn: current state plus the new intent."""
     params = (
@@ -150,6 +194,7 @@ def build_user_message(
     return (
         "当前参数（作为起点，可调整）："
         + json.dumps(params, ensure_ascii=False, sort_keys=True)
+        + image_context
         + "\n调色需求：\n"
         + text
     )

@@ -45,8 +45,8 @@ def worker_path() -> Path:
         candidates.append(Path(override))
     candidates.extend(
         [
-            ROOT / "build-arm64" / "Debug" / "render_worker.exe",
             ROOT / "build-arm64" / "Release" / "render_worker.exe",
+            ROOT / "build-arm64" / "Debug" / "render_worker.exe",
             ROOT / "build" / "Debug" / "render_worker.exe",
         ]
     )

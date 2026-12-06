@@ -8,9 +8,15 @@
 //   输出：画布上的预览像素，以及一块 64×64 离屏图读回后统计出的 RGB / 亮度直方图。
 //
 // 【核心图形学技术点】
-//   内嵌 6 段 GLSL、静态图 generateMipmap 抗锯齿、视频流不做 mipmap、
+//   内嵌视口 GLSL、与原生端共享后处理着色器、静图使用 mipmap、
 //   3-Pass Ping-Pong FBO 光学晕光、A/B 分屏、64×64 直方图 FBO 与 readPixels。
 // ============================================================================
+
+import { sampleImageContext, type AiImageContext } from "./image_context";
+import bloomExtract from "../../../shaders/bloom_extract.frag?raw";
+import bloomBlur from "../../../shaders/bloom_blur.frag?raw";
+import postComposite from "../../../shaders/post_composite.frag?raw";
+import { DEFAULT_TA, type TaEffects } from "./state_store";
 
 // 【着色器】全幅采样用的顶点程序。Pass 1（调色）、Pass 2（抽高光 / 模糊）和直方图都用它。
 // aPos 是单位正方形 [0,1]² 上的六个顶点（两个三角形）。
@@ -50,6 +56,18 @@ void main() {
 }
 `;
 
+const LUT_LOOKUP = `
+uniform sampler3D uLut;
+uniform vec3 uDomainMin;
+uniform vec3 uDomainMax;
+uniform float uLutSize;
+vec3 mapLut(vec3 rgb) {
+  vec3 q = clamp((rgb - uDomainMin) / (uDomainMax - uDomainMin), 0.0, 1.0);
+  vec3 tc = q * ((uLutSize - 1.0) / uLutSize) + vec3(0.5 / uLutSize);
+  return clamp(texture(uLut, tc).rgb, 0.0, 1.0);
+}
+`;
+
 // 【着色器】第 1 遍：2D 原图采样 + 3D LUT 查表。算法与 shaders/grade.frag 相同，
 // 差别只在 WebGL2 要写精度，以及信箱黑边（uv 出界）直接输出透明。
 const FS_GRADE = `#version 300 es
@@ -58,11 +76,8 @@ precision highp sampler3D;   // 3D 采样器同样高精度，三线性插值的
 in vec2 vUv;
 out vec4 fragColor;          // 写入调色 FBO 的颜色
 uniform sampler2D uImage;    // 原图，纹理单元 0
-uniform sampler3D uLut;      // 三维查找表，纹理单元 1，过滤为 LINEAR
-uniform vec3 uDomainMin;     // .cube 的 DOMAIN_MIN，归一化前的下端
-uniform vec3 uDomainMax;     // .cube 的 DOMAIN_MAX，归一化前的上端
-uniform float uLutSize;      // 格子边长 N
 uniform float uStrength;     // 混合强度 [0,1]
+${LUT_LOOKUP}
 void main() {
   // 信箱或过度平移会让 uv 跑出图像。出界处不采样，写成全透明，合成阶段可据此当黑边
   if (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0) {
@@ -70,101 +85,52 @@ void main() {
     return;
   }
   vec4 src = texture(uImage, vUv);   // 编码域 sRGB。静态图若开了 mipmap，这里按层级过滤
-  // Domain 归一化到 [0,1]，再夹紧，避免采样坐标掉进立方体外
-  vec3 q = clamp((src.rgb - uDomainMin) / (uDomainMax - uDomainMin), 0.0, 1.0);
-  // 半体素中心映射：把 [0,1] 输入区间映射到首尾体素中心 [0.5/N, 1-0.5/N]，
-  // 避免边界处插值偏移半个体素（配合 CLAMP_TO_EDGE）
-  vec3 tc = q * ((uLutSize - 1.0) / uLutSize) + vec3(0.5 / uLutSize);
-  // sampler3D + LINEAR = 硬件 8 邻域三线性插值
-  vec3 mapped = clamp(texture(uLut, tc).rgb, 0.0, 1.0);
+  vec3 mapped = mapLut(src.rgb);
   // mix(a,b,t) = a*(1-t)+b*t。t=0 原图，t=1 完全用 LUT
   vec3 graded = clamp(mix(src.rgb, mapped, uStrength), 0.0, 1.0);
   fragColor = vec4(graded, src.a);   // Alpha 原样保留
 }
 `;
 
-// 【着色器】晕光第 1 步：从调色结果里抽出高光。
-// 亮度用 BT.709 权重。smoothstep 做软拐点，避免亮部边缘变成硬切的光斑。
-const FS_EXTRACT = `#version 300 es
+const FS_HEATMAP = `#version 300 es
 precision highp float;
+precision highp sampler3D;
 in vec2 vUv;
 out vec4 fragColor;
-uniform sampler2D uTex;      // 上一遍的调色结果
+uniform sampler2D uImage;
+uniform float uHeatmapMax;
+${LUT_LOOKUP}
 void main() {
-  vec3 c = texture(uTex, vUv).rgb;
-  // 编码域亮度代理：人眼对绿最敏感，所以 G 权重大约是 R 的 3 倍、B 的 10 倍
-  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  // smoothstep(edge0, edge1, x)：x≤0.55 得 0，x≥0.82 得 1，中间是平滑的 S 形。
-  // 门槛比 0.64 更早抬起，树叶边缘和次高光也能进入光晕，而不是只剩最亮的几个点。
-  float t = smoothstep(0.55, 0.82, l);
-  // rgb 乘上 t：暗的地方变成 0；alpha 槽里另存一份权重，便于看抽取掩码
-  fragColor = vec4(c * t, t);
-}
-`;
-
-// 【着色器】可分离高斯模糊的一遍。Ping-Pong 时先沿 X 再沿 Y，各做两次。
-// 权重是 9 点高斯的一维切片，中心最高，向两侧衰减。
-const FS_BLUR = `#version 300 es
-precision highp float;
-in vec2 vUv;
-out vec4 fragColor;
-uniform sampler2D uTex;    // 当前要模糊的那张半分辨率纹理
-uniform vec2 uTexel;       // 一个纹素的宽高，即 (1/宽, 1/高)，用来把“第 i 个像素”换成纹理坐标
-uniform vec2 uAxis;        // 模糊方向。(1,0) 水平，(0,1) 垂直
-void main() {
-  vec3 acc = vec3(0.0);    // 加权颜色累加
-  float wsum = 0.0;        // 权重累加，最后相除，避免权重总和不精确时变亮或变暗
-  // 下标 0 是中心权重，1..4 是离开中心 1 到 4 个像素的权重。左右共用同一权重。
-  const float w[5] = float[5](0.227027, 0.1945948, 0.1216216, 0.054054, 0.016216);
-  for (int i = -4; i <= 4; i++) {
-    int j = abs(i);                        // 高斯左右对称，-i 与 +i 用同一个权重
-    float wgt = w[j];
-    vec2 off = uAxis * uTexel * float(i);  // 沿指定轴偏移 i 个纹素
-    acc += texture(uTex, vUv + off).rgb * wgt;
-    wsum += wgt;
-  }
-  fragColor = vec4(acc / wsum, 1.0);       // 归一化后的模糊颜色，alpha 固定为不透明
-}
-`;
-
-// 【着色器】第 3 遍：把原图、调色结果、晕光合到一起，并实现 A/B 对比。
-// 屏幕合成用 VS_VIEW（带缩放）；直方图用 VS_FULL（铺满整幅图像，不受平移影响）。
-const FS_COMPOSITE = `#version 300 es
-precision highp float;
-in vec2 vUv;
-in vec2 vScreenUv;            // 屏幕舞台坐标 [0,1]，与 DOM 分割线使用同一套坐标
-out vec4 fragColor;
-uniform sampler2D uImage;     // 原图，单元 0
-uniform sampler2D uGraded;    // 调色 FBO，单元 1
-uniform sampler2D uBloom;     // 模糊后的高光，单元 2
-uniform float uBloomAmt;      // 晕光强度，0 表示不加
-uniform float uSplitRatio;    // 分屏位置（屏幕舞台宽度的比例），0.5 表示从正中切开
-uniform int uCompareMode;     // 0 只看效果，1 左右分屏，2 只看原图
-void main() {
-  // 信箱区域 uv 出界，输出透明，画布清屏色透出来成为黑边
-  if (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0) {
+  if (any(lessThan(vUv, vec2(0.0))) || any(greaterThan(vUv, vec2(1.0)))) {
     fragColor = vec4(0.0);
     return;
   }
   vec4 src = texture(uImage, vUv);
-  vec3 graded = texture(uGraded, vUv).rgb;
-  vec3 bloom = texture(uBloom, vUv).rgb;
-  // 略偏暖的染色：R 抬一点、B 压一点，让高光更像光学光晕而不是纯白雾
-  vec3 warm = bloom * vec3(1.05, 0.98, 0.92);
-  // 0.85 是晕光混入调色结果的固定比例，再乘用户拉杆 uBloomAmt
-  vec3 effect = graded + warm * uBloomAmt * 0.85;
-  vec3 rgb = effect;
-  if (uCompareMode == 2) {
-    rgb = src.rgb;                                             // 只看调色前
-  } else if (uCompareMode == 1) {
-    // 按屏幕坐标切分，不受缩放、平移和信箱影响：左侧纯原图（无 LUT、无晕光），右侧 LUT + 晕光
-    rgb = vScreenUv.x < uSplitRatio ? src.rgb : effect;
-  }
-  fragColor = vec4(rgb, 1.0);                                  // 预览本身不透，黑边已在上面处理
+  vec3 mapped = mapLut(src.rgb);
+  const vec3 ramp[5] = vec3[5](
+    vec3(0.04, 0.08, 0.27), vec3(0.0, 0.84, 0.97), vec3(0.18, 0.87, 0.37),
+    vec3(1.0, 0.9, 0.14), vec3(1.0, 0.14, 0.18)
+  );
+  float level = clamp(distance(mapped, src.rgb) / uHeatmapMax, 0.0, 1.0) * 4.0;
+  int lower = min(int(level), 3);
+  vec3 color = mix(ramp[lower], ramp[lower + 1], level - float(lower));
+  fragColor = vec4(color, src.a);
 }
 `;
 
-export type CompareModeGl = 0 | 1 | 2;  // 0 效果，1 左右分屏，2 原图
+// Use the native shader sources verbatim, with an ES header and viewport defines.
+function webFragment(source: string, defines = ""): string {
+  return "#version 300 es\nprecision highp float;\n" + defines
+    + source.slice(source.indexOf("\n") + 1);
+}
+
+const FS_EXTRACT = webFragment(bloomExtract);
+const FS_BLUR = webFragment(bloomBlur);
+const compositeShader = (withTa: boolean) => webFragment(
+  postComposite, withTa ? "#define WEB_PREVIEW\n#define POST_FX\n" : "#define WEB_PREVIEW\n",
+);
+
+export type CompareModeGl = 0 | 1 | 2 | 3;  // 0 效果，1 左右分屏，2 原图，3 LUT 距离
 
 export interface HistogramBins {
   r: Float32Array;
@@ -172,6 +138,7 @@ export interface HistogramBins {
   b: Float32Array;
   luma: Float32Array;
   samples: number;
+  chroma: Float32Array;
 }
 
 export type HistogramCallback = (bins: HistogramBins) => void;
@@ -212,11 +179,12 @@ function isSourceReady(el: HTMLImageElement | HTMLVideoElement): boolean {
   return el.complete && el.naturalWidth > 0;
 }
 
-// 【模块功能】视口类。构造时创建上下文、6 段着色器链成的 5 个程序、几何、纹理和直方图 FBO。
+// 【模块功能】创建 WebGL2 上下文、调色与合成程序、共享几何和直方图 FBO。
 export class GlViewport {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
   private vao: WebGLVertexArrayObject;
+  private vbo!: WebGLBuffer;
   private imageTex: WebGLTexture;
   private lutTex: WebGLTexture;
   private progGrade: WebGLProgram;
@@ -224,11 +192,17 @@ export class GlViewport {
   private progBlur: WebGLProgram;
   private progComposite: WebGLProgram;
   private progCompositeFull: WebGLProgram;
+  private progTa: WebGLProgram;
+  private progTaFull: WebGLProgram;
+  private progHeatmap: WebGLProgram;
   private locGrade = {} as Record<string, WebGLUniformLocation | null>;
   private locExtract = {} as Record<string, WebGLUniformLocation | null>;
   private locBlur = {} as Record<string, WebGLUniformLocation | null>;
   private locComposite = {} as Record<string, WebGLUniformLocation | null>;
   private locCompositeFull = {} as Record<string, WebGLUniformLocation | null>;
+  private locTa = {} as Record<string, WebGLUniformLocation | null>;
+  private locTaFull = {} as Record<string, WebGLUniformLocation | null>;
+  private locHeatmap = {} as Record<string, WebGLUniformLocation | null>;
   private raf = 0;
   private source: HTMLImageElement | HTMLVideoElement | null = null;
   private frameReady = false;
@@ -243,7 +217,10 @@ export class GlViewport {
   private domainMax: [number, number, number] = [1, 1, 1];
   private strength = 1;
   private bloom = 0;
+  private ta = DEFAULT_TA;
+  private taEnabled = false;
   private compareMode: CompareModeGl = 0;
+  private heatmapMax = 0.25;
   private splitRatio = 0.5;
   private zoom = 1;
   private panX = 0;
@@ -267,6 +244,7 @@ export class GlViewport {
   private histDirty = true;
   private histLastAt = 0;
   private renderPaused = false;
+  private destroyed = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -288,8 +266,11 @@ export class GlViewport {
     this.progGrade = this.createProgram(VS_FULL, FS_GRADE);
     this.progExtract = this.createProgram(VS_FULL, FS_EXTRACT);
     this.progBlur = this.createProgram(VS_FULL, FS_BLUR);
-    this.progComposite = this.createProgram(VS_VIEW, FS_COMPOSITE);
-    this.progCompositeFull = this.createProgram(VS_FULL, FS_COMPOSITE);
+    this.progComposite = this.createProgram(VS_VIEW, compositeShader(false));
+    this.progCompositeFull = this.createProgram(VS_FULL, compositeShader(false));
+    this.progTa = this.createProgram(VS_VIEW, compositeShader(true));
+    this.progTaFull = this.createProgram(VS_FULL, compositeShader(true));
+    this.progHeatmap = this.createProgram(VS_VIEW, FS_HEATMAP);
     this.vao = gl.createVertexArray()!;
     this.imageTex = gl.createTexture()!;
     this.lutTex = gl.createTexture()!;
@@ -302,11 +283,9 @@ export class GlViewport {
     this.bindAllLocations();
     this.uploadPlaceholderImage();
     this.uploadLut(buildIdentityLut(2), 2, [0, 0, 0], [1, 1, 1]);
-    // 预览画布需要混合：信箱区域 alpha=0 时透出清屏色。调色数学本身在着色器里完成，不靠混合。
-    gl.enable(gl.BLEND);
-    // SRC_ALPHA / ONE_MINUS_SRC_ALPHA：标准直通 Alpha 混合，结果 = src.rgb*src.a + dst.rgb*(1-src.a)
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.BLEND);       // 直接写入直通 RGBA，由浏览器合成透明区域
     gl.disable(gl.DEPTH_TEST);  // 全屏四边形没有前后关系，深度测试只会干扰
+    gl.disable(gl.DITHER);
   }
 
   private createShader(type: number, source: string): WebGLShader {
@@ -315,7 +294,9 @@ export class GlViewport {
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      throw new Error(gl.getShaderInfoLog(shader) || "shader compile failed");
+      const message = gl.getShaderInfoLog(shader) || "shader compile failed";
+      gl.deleteShader(shader);
+      throw new Error(message);
     }
     return shader;
   }
@@ -324,13 +305,27 @@ export class GlViewport {
   private createProgram(vs: string, fs: string): WebGLProgram {
     const gl = this.gl;
     const program = gl.createProgram()!;
-    gl.attachShader(program, this.createShader(gl.VERTEX_SHADER, vs));
-    gl.attachShader(program, this.createShader(gl.FRAGMENT_SHADER, fs));
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(program) || "link failed");
+    let vertex: WebGLShader | null = null;
+    let fragment: WebGLShader | null = null;
+    let linked = false;
+    try {
+      vertex = this.createShader(gl.VERTEX_SHADER, vs);
+      fragment = this.createShader(gl.FRAGMENT_SHADER, fs);
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program) || "link failed");
+      }
+      gl.detachShader(program, vertex);
+      gl.detachShader(program, fragment);
+      linked = true;
+      return program;
+    } finally {
+      if (!linked) gl.deleteProgram(program);
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
     }
-    return program;
   }
 
   // 【模块功能】上传一块盖住单位正方形的四边形（两个三角形、6 个顶点）。
@@ -339,9 +334,9 @@ export class GlViewport {
     const gl = this.gl;
     // 两个三角形：(0,0)-(1,0)-(0,1) 与 (0,1)-(1,0)-(1,1)，正好铺满 [0,1]²
     const quad = new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]);
-    const vbo = gl.createBuffer();
+    this.vbo = gl.createBuffer()!;
     gl.bindVertexArray(this.vao);                         // 之后的顶点属性状态记在这个 VAO 上
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
     // STATIC_DRAW：顶点只上传一次，GPU 可以把它放在适合反复绘制的内存里
     gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
     for (const prog of [
@@ -350,6 +345,9 @@ export class GlViewport {
       this.progBlur,
       this.progComposite,
       this.progCompositeFull,
+      this.progTa,
+      this.progTaFull,
+      this.progHeatmap,
     ]) {
       gl.useProgram(prog);
       const loc = gl.getAttribLocation(prog, "aPos");
@@ -445,6 +443,15 @@ export class GlViewport {
       this.histTex,
       0,
     );
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    const error = gl.getError();
+    if (status !== gl.FRAMEBUFFER_COMPLETE || error !== gl.NO_ERROR) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      const details = status !== gl.FRAMEBUFFER_COMPLETE
+        ? `status ${status}`
+        : `WebGL error ${error}`;
+      throw new Error(`Histogram framebuffer is incomplete (${details})`);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);  // 解绑，避免后续清屏误写到直方图
   }
 
@@ -461,32 +468,22 @@ export class GlViewport {
   }
 
   private bindAllLocations(): void {
+    const lut = ["uImage", "uLut", "uDomainMin", "uDomainMax", "uLutSize"];
+    const view = ["uPan", "uZoom", "uAspect"];
+    const composite = ["uImage", "uGraded", "uBloom", "uBloomAmt", "uSplitRatio", "uCompareMode"];
+    const ta = ["uTa", "uImageAspect", "uTexSize"];
     this.bindProgramLocs(
       this.progGrade,
-      ["uImage", "uLut", "uDomainMin", "uDomainMax", "uLutSize", "uStrength"],
+      [...lut, "uStrength"],
       this.locGrade,
     );
     this.bindProgramLocs(this.progExtract, ["uTex"], this.locExtract);
-    this.bindProgramLocs(this.progBlur, ["uTex", "uTexel", "uAxis"], this.locBlur);
-    const viewShared = ["uPan", "uZoom", "uAspect"];
-    this.bindProgramLocs(
-      this.progComposite,
-      [
-        ...viewShared,
-        "uImage",
-        "uGraded",
-        "uBloom",
-        "uBloomAmt",
-        "uSplitRatio",
-        "uCompareMode",
-      ],
-      this.locComposite,
-    );
-    this.bindProgramLocs(
-      this.progCompositeFull,
-      ["uImage", "uGraded", "uBloom", "uBloomAmt", "uSplitRatio", "uCompareMode"],
-      this.locCompositeFull,
-    );
+    this.bindProgramLocs(this.progBlur, ["uTex", "uDirection", "uTexelScale"], this.locBlur);
+    this.bindProgramLocs(this.progComposite, [...view, ...composite], this.locComposite);
+    this.bindProgramLocs(this.progCompositeFull, composite, this.locCompositeFull);
+    this.bindProgramLocs(this.progTa, [...view, ...composite, ...ta], this.locTa);
+    this.bindProgramLocs(this.progTaFull, [...composite, ...ta], this.locTaFull);
+    this.bindProgramLocs(this.progHeatmap, [...view, ...lut, "uHeatmapMax"], this.locHeatmap);
     const gl = this.gl;
     gl.useProgram(this.progGrade);
     gl.uniform1i(this.locGrade.uImage, 0);
@@ -495,14 +492,20 @@ export class GlViewport {
     gl.uniform1i(this.locExtract.uTex, 0);
     gl.useProgram(this.progBlur);
     gl.uniform1i(this.locBlur.uTex, 0);
-    gl.useProgram(this.progComposite);
-    gl.uniform1i(this.locComposite.uImage, 0);
-    gl.uniform1i(this.locComposite.uGraded, 1);
-    gl.uniform1i(this.locComposite.uBloom, 2);
-    gl.useProgram(this.progCompositeFull);
-    gl.uniform1i(this.locCompositeFull.uImage, 0);
-    gl.uniform1i(this.locCompositeFull.uGraded, 1);
-    gl.uniform1i(this.locCompositeFull.uBloom, 2);
+    gl.useProgram(this.progHeatmap);
+    gl.uniform1i(this.locHeatmap.uImage, 0);
+    gl.uniform1i(this.locHeatmap.uLut, 1);
+    for (const [program, loc] of [
+      [this.progComposite, this.locComposite],
+      [this.progCompositeFull, this.locCompositeFull],
+      [this.progTa, this.locTa],
+      [this.progTaFull, this.locTaFull],
+    ] as const) {
+      gl.useProgram(program);
+      gl.uniform1i(loc.uImage, 0);
+      gl.uniform1i(loc.uGraded, 1);
+      gl.uniform1i(loc.uBloom, 2);
+    }
   }
 
   /** Exposed for acceptance tooling (B1 mipmap probe). */
@@ -583,6 +586,16 @@ export class GlViewport {
     return this.source !== null;
   }
 
+  captureAiContext(): AiImageContext | null {
+    if (!this.source) return null;
+    try {
+      return sampleImageContext(this.source);
+    } catch {
+      // Sampling an unavailable or cross-origin frame must not block text-only grading.
+      return null;
+    }
+  }
+
   // 【模块功能】把烘焙好的 LUT 上传成三维浮点纹理。
   // 【关键参数】samples 长度必须是 size³×3，顺序 R 最快、B 最慢。
   // 【渲染管线阶段】纹理上传。优先 RGB16F（省带宽），驱动不接受时退回 RGB32F。
@@ -653,6 +666,13 @@ export class GlViewport {
     this.histDirty = true;
   }
 
+  setTa(effects: TaEffects): void {
+    if (effects === this.ta) return;
+    this.ta = effects;
+    this.taEnabled = Object.values(effects).some(value => value > 0);
+    this.histDirty = true;
+  }
+
   /** 切到 3D 色彩立方体时暂停主视口绘制以节省 GPU */
   setRenderPaused(paused: boolean): void {
     this.renderPaused = paused;
@@ -662,6 +682,10 @@ export class GlViewport {
     this.compareMode = mode;
     this.splitRatio = split;
     this.histDirty = true;
+  }
+
+  setHeatmapMax(value: 0.25 | 0.5): void {
+    this.heatmapMax = value;
   }
 
   setViewTransform(zoom: number, panX: number, panY: number): void {
@@ -707,7 +731,7 @@ export class GlViewport {
   // graded 与图像同分辨率（长边不超过 2560）；ping / pong 是半分辨率，供晕光来回画。
   private ensureFbos(): void {
     const { w, h } = this.gradedPixelSize();
-    if (this.graded && this.fboW === w && this.fboH === h) return;
+    if (this.graded && this.ping && this.pong && this.fboW === w && this.fboH === h) return;
     this.disposeFbos();
     this.fboW = w;
     this.fboH = h;
@@ -732,7 +756,17 @@ export class GlViewport {
     const fbo = gl.createFramebuffer()!;
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    const error = gl.getError();
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE || error !== gl.NO_ERROR) {
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      const details = status !== gl.FRAMEBUFFER_COMPLETE
+        ? `status ${status}`
+        : `WebGL error ${error}`;
+      throw new Error(`Color framebuffer is incomplete (${details})`);
+    }
     return { fbo, tex, w, h };
   }
 
@@ -796,7 +830,6 @@ export class GlViewport {
       const h = isVideo ? src.videoHeight : src.naturalHeight;
       if (w > 0 && h > 0) {
         this.imgAspect = w / h;
-        this.disposeFbos();
       }
     } catch (err) {
       console.warn("texImage2D failed", err);
@@ -917,8 +950,8 @@ export class GlViewport {
       gl.useProgram(this.progBlur);
       gl.uniform1i(this.locBlur.uTex, 0);
       // texelScale=1 时偏移 1 个纹素；第 2 轮传 2，等价于着色器里的 2.0 * uTexel，光晕扩散更开。
-      gl.uniform2f(this.locBlur.uTexel, texelScale / src.w, texelScale / src.h);
-      gl.uniform2f(this.locBlur.uAxis, axisX, axisY);
+      gl.uniform1f(this.locBlur.uTexelScale, texelScale);
+      gl.uniform2f(this.locBlur.uDirection, axisX, axisY);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, src.tex);
       this.drawQuad();
@@ -938,18 +971,33 @@ export class GlViewport {
     viewW: number,
     viewH: number,
     bloomTex: WebGLTexture,
+    fullImage = false,
   ): void {
     const gl = this.gl;
-    // 只有上屏这一遍恢复混合，信箱区域 alpha=0 才能透出清屏色。离屏两遍在各自入口关掉混合。
-    gl.enable(gl.BLEND);
+    // 直接写直通 RGBA，保留源图 Alpha；画布由浏览器按 straight-alpha 合成。
+    gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
     gl.viewport(0, 0, viewW, viewH);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    this.setQuadUniforms(this.progComposite, this.locComposite, viewW, viewH);
-    gl.uniform1f(this.locComposite.uBloomAmt, this.bloom);
-    gl.uniform1f(this.locComposite.uSplitRatio, this.splitRatio);
-    gl.uniform1i(this.locComposite.uCompareMode, this.compareMode);
+    const useTa = this.taEnabled && (fullImage || this.compareMode !== 2);
+    const program = fullImage
+      ? (useTa ? this.progTaFull : this.progCompositeFull)
+      : (useTa ? this.progTa : this.progComposite);
+    const loc = fullImage
+      ? (useTa ? this.locTaFull : this.locCompositeFull)
+      : (useTa ? this.locTa : this.locComposite);
+    if (fullImage) gl.useProgram(program);
+    else this.setQuadUniforms(program, loc, viewW, viewH);
+    gl.uniform1f(loc.uBloomAmt, this.bloom);
+    gl.uniform1f(loc.uSplitRatio, this.splitRatio);
+    gl.uniform1i(loc.uCompareMode, fullImage ? 0 : this.compareMode);
+    if (useTa) {
+      const { celBands, celEdge, aberration, vignette } = this.ta;
+      gl.uniform4f(loc.uTa, celBands, celEdge, aberration, vignette);
+      gl.uniform2f(loc.uTexSize, this.graded!.w, this.graded!.h);
+      gl.uniform1f(loc.uImageAspect, this.imgAspect);
+    }
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, bloomTex);
     gl.activeTexture(gl.TEXTURE1);
@@ -959,26 +1007,19 @@ export class GlViewport {
     this.drawQuad();
   }
 
-  /** Histogram / analytics: full-image UV, preview mode only. */
-  private passCompositeFull(
-    targetFbo: WebGLFramebuffer,
-    viewW: number,
-    viewH: number,
-    bloomTex: WebGLTexture,
-  ): void {
+  private passHeatmap(): void {
     const gl = this.gl;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
-    gl.viewport(0, 0, viewW, viewH);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.useProgram(this.progCompositeFull);
-    gl.uniform1f(this.locCompositeFull.uBloomAmt, this.bloom);
-    gl.uniform1f(this.locCompositeFull.uSplitRatio, 0.5);
-    gl.uniform1i(this.locCompositeFull.uCompareMode, 0);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, bloomTex);
+    const loc = this.locHeatmap;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    this.setQuadUniforms(this.progHeatmap, loc, this.canvas.width, this.canvas.height);
+    gl.uniform1f(loc.uHeatmapMax, this.heatmapMax);
+    gl.uniform3f(loc.uDomainMin, ...this.domainMin);
+    gl.uniform3f(loc.uDomainMax, ...this.domainMax);
+    gl.uniform1f(loc.uLutSize, this.lutSize);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.graded!.tex);
+    gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
     this.drawQuad();
@@ -1025,7 +1066,8 @@ export class GlViewport {
     if (!this.frameReady) return;
 
     this.frames += 1;
-    this.renderPipeline(null, canvas.width, canvas.height);
+    if (this.compareMode === 3) this.passHeatmap();
+    else this.renderPipeline(null, canvas.width, canvas.height);
     this.maybeSampleHistogram();
   }
 
@@ -1050,7 +1092,7 @@ export class GlViewport {
     const gl = this.gl;
     const bloomTex = this.renderOffscreenBloomTex();
     if (!bloomTex) return null;
-    this.passCompositeFull(this.histFbo, HIST_SIZE, HIST_SIZE, bloomTex);
+    this.passComposite(this.histFbo, HIST_SIZE, HIST_SIZE, bloomTex, true);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.histFbo);
     // 从直方图 FBO 左下角读 64×64 个 RGBA8 像素到 histPixels。这是同步回读，会等 GPU 画完。
     gl.readPixels(
@@ -1071,6 +1113,7 @@ export class GlViewport {
     const luma = new Float32Array(256);
     let samples = 0;
     const px = this.histPixels;
+    const chroma = new Float32Array(HIST_SIZE * HIST_SIZE * 2);
     for (let i = 0; i < px.length; i += 4) {
       if (px[i + 3] < 8) continue;
       const cr = px[i];
@@ -1080,12 +1123,13 @@ export class GlViewport {
       g[cg] += 1;
       b[cb] += 1;
       // BT.709 亮度权重，与抽高光着色器里的系数相同，保证直方图亮度和光晕判据一致。
-      const y = Math.min(255, Math.round(0.2126 * cr + 0.7152 * cg + 0.0722 * cb));
+      const l = 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+      const y = Math.min(255, Math.round(l));
       luma[y] += 1;
+      chroma[2 * samples] = (cb - l) / (255 * 1.8556);
+      chroma[2 * samples + 1] = (cr - l) / (255 * 1.5748);
       samples += 1;
     }
-    if (samples === 0) return null;
-
     const smooth = (src: Float32Array) => {
       const out = new Float32Array(256);
       for (let i = 0; i < 256; i++) {
@@ -1102,7 +1146,8 @@ export class GlViewport {
     const sb = smooth(b);
     const sy = smooth(luma);
 
-    let peak = 0;
+    // 全透明素材没有有效像素。送出零直方图，让示波器清除上一张图的读数。
+    let peak = 1;
     for (let i = 0; i < 256; i++) {
       peak = Math.max(peak, sr[i], sg[i], sb[i], sy[i]);
     }
@@ -1120,11 +1165,12 @@ export class GlViewport {
       b: norm(sb),
       luma: norm(sy),
       samples,
+      chroma: chroma.subarray(0, samples * 2),
     };
   }
 
   startLoop(): void {
-    if (this.raf) return;
+    if (this.raf || this.destroyed) return;
     const tick = () => {
       this.raf = requestAnimationFrame(tick);
       try {
@@ -1147,7 +1193,30 @@ export class GlViewport {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.stopLoop();
     this.disposeFbos();
+    const gl = this.gl;
+    gl.useProgram(null);
+    gl.deleteFramebuffer(this.histFbo);
+    gl.deleteTexture(this.histTex);
+    gl.deleteTexture(this.imageTex);
+    gl.deleteTexture(this.lutTex);
+    gl.deleteTexture(this.blackTex);
+    gl.deleteBuffer(this.vbo);
+    gl.deleteVertexArray(this.vao);
+    for (const program of [
+      this.progGrade,
+      this.progExtract,
+      this.progBlur,
+      this.progComposite,
+      this.progCompositeFull,
+      this.progTa,
+      this.progTaFull,
+      this.progHeatmap,
+    ]) {
+      gl.deleteProgram(program);
+    }
   }
 }

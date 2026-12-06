@@ -24,6 +24,8 @@ class Proposal:
     source: str  # "ai" | "offline"
     provider: str
     model: str
+    image_context: str | None = None
+    post_fx: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,7 @@ class AIConfig:
     max_retries: int = 2
     temperature: float = 0.3
     offline_only: bool = False
+    multimodal: bool = False
 
     @property
     def configured(self) -> bool:
@@ -136,6 +139,7 @@ def load_config(env_file: str | Path | None = None) -> AIConfig:
         max_retries=_int_env("AI_MAX_RETRIES", 2, 0, 5),
         temperature=_float_env("AI_TEMPERATURE", 0.3, 0.0, 1.5),
         offline_only=_truthy(os.environ.get("AI_OFFLINE_ONLY")),
+        multimodal=_truthy(os.environ.get("AI_MULTIMODAL")),
     )
 
 
@@ -165,10 +169,10 @@ def build_provider(config: AIConfig):
         from .offline import OfflineProvider
 
         return OfflineProvider()
-    if config.provider != "deepseek":
+    if config.provider not in ("deepseek", "minimax", "openai-compatible"):
         raise AIError(
             "AI_AUTH",
-            f"暂未实现 provider={config.provider}；P0 仅支持 deepseek 与离线模板",
+            f"不支持 provider={config.provider}，请选择 deepseek、minimax 或 openai-compatible",
         )
     from .deepseek import DeepSeekProvider
 

@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from app.post_fx import normalize_post_fx
 from baker.params import PARAM_KEYS, PARAM_RANGES, ColorParams, load_preset
 
+from .post_fx_intent import requested_effects
 from .provider import AIError, Proposal, summary_from_params
 
 _WARM = (
@@ -413,11 +415,26 @@ class OfflineProvider:
         intent: str,
         current_params: ColorParams,
         cancel_event: threading.Event | None = None,
+        *,
+        image_stats: dict | None = None,
+        image_data_url: str | None = None,
+        post_fx: dict | None = None,
     ) -> Proposal:
         if cancel_event is not None and cancel_event.is_set():
             raise AIError("CANCELLED", "请求已取消")
 
         text = (intent or "").strip().lower()
+        effects = normalize_post_fx(post_fx)
+        edits, _ = requested_effects(text, effects)
+        proposal = self._generate_color(text, current_params)
+        if post_fx is None and not edits:
+            return proposal
+        effects.update(edits)
+        if edits and proposal.summary.startswith("离线模式未能识别"):
+            proposal = replace(proposal, summary="已按离线规则调整后处理。")
+        return replace(proposal, post_fx=effects)
+
+    def _generate_color(self, text: str, current_params: ColorParams) -> Proposal:
         numeric = _parse_numeric_assignments(text)
         if len(numeric) >= 2:
             merged = current_params.as_dict()

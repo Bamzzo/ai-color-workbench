@@ -30,6 +30,7 @@ export interface TopToolbarController extends TopToolbarHandlers {
   pickImage: () => void;
   pickVideo: () => void;
   updateHistory: (canUndo: boolean, canRedo: boolean) => void;
+  selectCompareMode: (mode: CompareMode) => void;
 }
 
 export function buildTopToolbar(): TopToolbarController {
@@ -60,24 +61,31 @@ export function buildTopToolbar(): TopToolbarController {
     { id: "preview", label: "调色预览" },
     { id: "split", label: "A/B 分屏" },
     { id: "hold", label: "按住原图" },
+    { id: "heatmap", label: "映射热力图" },
     { id: "lut3d", label: "3D 色彩立方体" },
   ];
   const segButtons: HTMLButtonElement[] = [];
+  const selectCompareMode = (mode: CompareMode) => {
+    for (const button of segButtons) {
+      const selected = button.dataset.mode === mode;
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-pressed", String(selected));
+    }
+  };
   for (const m of modes) {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = m.label;
+    if (m.id === "heatmap") b.title = "原图与 LUT 映射结果的 RGB 欧氏距离";
     b.dataset.mode = m.id;
     b.addEventListener("click", () => {
+      selectCompareMode(m.id);
       handlers.onCompareChange?.(m.id);
-      for (const x of segButtons) {
-        x.classList.toggle("active", x.dataset.mode === m.id);
-      }
     });
-    if (m.id === "preview") b.classList.add("active");
     segButtons.push(b);
     seg.appendChild(b);
   }
+  selectCompareMode("preview");
   center.appendChild(seg);
 
   const undoBtn = iconBtn("撤销", iconUndo, () => handlers.onUndo?.(), true);
@@ -109,7 +117,7 @@ export function buildTopToolbar(): TopToolbarController {
   }
   const exportNote = document.createElement("div");
   exportNote.className = "export-menu-note";
-  exportNote.textContent = "注：离线导出包含完整 3D LUT 调色，光学晕光仅作用于实时预览";
+  exportNote.textContent = "静图包含当前 LUT、晕光和 TA 特效。视频与 .cube 使用 16 维参数生成 LUT，不含外部 LUT 或空间特效。";
   exportMenu.appendChild(exportNote);
   exportBtn.addEventListener("click", () => {
     if (exportBtn.disabled) return;
@@ -143,6 +151,7 @@ export function buildTopToolbar(): TopToolbarController {
   });
 
   const controller: TopToolbarController = {
+    selectCompareMode,
     bar,
     setProgress(p: number, msg: string) {
       if (p < 0) {
