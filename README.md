@@ -28,7 +28,9 @@
 
 ### AI Shader 实验室
 
-MiniMax-M4 可结合原图统计与缩略图，按描述生成屏幕空间特效。生成源码只包含函数定义，入口为 `applyCustomFx`，Python 和 TypeScript 各执行一次静态安检。WebGL2 编译或链接失败时，前端可把错误日志和源码发回模型修复，最多两轮。成功后可调整混合强度及 1–4 个参数，动画效果可冻结当前时间。五个已验证的离线模板可直接运行：CRT 电视、Kuwahara 油画、漫画半调网点、红外热成像、VHS 故障。在线失败会显示分类诊断并保留当前画布，用户可重试或主动选模板。
+MiniMax-M4 默认使用文字和原图影调统计生成屏幕空间特效。勾选「附带原图视觉分析」后，配置了视觉能力的服务也会收到缩略图。模型分开输出 `json` 元数据和 `glsl` 源码两个代码块，后端通过 SSE 聚合正文并兼容旧的单 JSON 结果。生成源码只包含函数定义，入口为 `applyCustomFx`，Python 和 TypeScript 各执行一次静态安检。WebGL2 编译或链接失败时，前端可把错误日志和源码发回模型修复，最多两轮。成功后可调整混合强度及 1–4 个参数，动画效果可冻结当前时间。
+
+五个已验证的离线模板为 CRT 电视、Kuwahara 油画、漫画半调网点、红外热成像和 VHS 故障。在线失败时，面板显示网络、超时、JSON 解析、静态安检或编译修复等诊断，保留当前画布并提供重试和手动模板入口。
 
 静图导出将当前 Shader 源码写入渲染任务目录，并通过文件路径与 uniform 值交给 C++ worker。`custom_fx_wrapper.frag` 在 OpenGL 端动态编译，应用到标准后处理结果，导出 PNG 无损编码渲染后的 RGBA8。[纯函数契约与导出协议](docs/AI_COLOR_WORKBENCH_TECHNICAL_OVERVIEW.md#36-ai-shader-合成安检与原生导出)
 
@@ -79,7 +81,7 @@ Tkinter 桌面端 ── app/pipeline.py ── EngineClient ── C++17 / Open
 | AI Shader 实验室 |
 | --- |
 | ![AI Shader 实验室生效画面、动态参数滑杆及展开的 GLSL 源码](docs/screenshots/07-ai-shader-lab.png) |
-| 中央显示实时特效，右侧显示生成状态、参数滑杆和源码，底栏标出当前生效的自定义 GLSL。 |
+| 中央显示实时特效，右侧显示默认关闭的原图视觉选项、模型生成的参数滑杆和展开的源码，底栏标出当前生效的自定义 GLSL。 |
 
 ## 五、五维实验与性能记录
 
@@ -122,7 +124,7 @@ Copy-Item .env.example .env
 # 按需在本地 .env 配置 AI_PROVIDER / AI_BASE_URL / AI_MODEL / AI_API_KEY；不要提交该文件。
 ```
 
-未配置密钥时，调色走本地规则，Shader 实验室可按关键词匹配内置模板。`AI_DIRECT_DOMAINS` 默认列出 MiniMax 中国站、其余 MiniMax 默认主机和 DeepSeek，命中时 HTTP 客户端显式禁用系统代理。`AI_BYPASS_PROXY=true` 可使全部 AI 请求直连。`AI_SHADER_TIMEOUT_S` 默认 90 秒，后端的一次输出校验修复使用独立读取时限。[配置示例](.env.example)
+未配置密钥时，调色走本地规则，Shader 实验室可按关键词匹配内置模板。`AI_DIRECT_DOMAINS` 默认列出 MiniMax 中国站、其余 MiniMax 默认主机和 DeepSeek，命中时 HTTP 客户端显式禁用系统代理。`AI_BYPASS_PROXY=true` 可使全部 AI 请求直连。Shader 可用 `AI_SHADER_MODEL` 单独选模型，默认沿用 `AI_MODEL`。默认输出预算为 8192 token，推理档位为 `low`。读流空闲上限为 45 秒，`AI_SHADER_TIMEOUT_S` 默认 180 秒，包含一次后端输出校验修复。[配置示例](.env.example)
 
 ### 启动浏览器工作台
 
@@ -165,7 +167,7 @@ npm ci
 npm run build
 ```
 
-2026-12-07 汇报基线为 **240 项 Python 单测通过**，Vite/TypeScript 生产构建通过。同日重编的 Release Worker 时间戳为 **2026-12-07 11:20:01**，`--selftest` 通过。五维测评可通过 `tools/run_benchmark.py` 复跑，脚本会更新 `runtime/benchmark_results/` 中的报告和图表。
+2026-12-07 汇报复核为 **247 项 Python 单测通过**，Vite/TypeScript 生产构建通过。Release Worker 时间戳为 **2026-12-07 11:20:01（UTC+8）**，`--selftest` 通过。五维测评可通过 `tools/run_benchmark.py` 复跑，脚本会更新 `runtime/benchmark_results/` 中的报告和图表。
 
 ## 七、已知边界与后续方向
 

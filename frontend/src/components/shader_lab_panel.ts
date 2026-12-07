@@ -1,5 +1,5 @@
 import type { GlViewport, ShaderCompileResult } from "../core/gl_viewport";
-import { api, type CustomShaderExport, type ShaderProposal } from "../services/api_client";
+import { api, type CustomShaderExport, type ShaderProposal, type ShaderStatus } from "../services/api_client";
 
 const PRESETS = [
   ["crt", "CRT 电视"], ["kuwahara", "Kuwahara 油画"], ["halftone", "半调网点"],
@@ -7,7 +7,7 @@ const PRESETS = [
 ] as const;
 
 export function buildShaderLabPanel(container: HTMLElement, viewport: GlViewport,
-                                    onActiveChange: (name: string) => void, model: () => string) {
+                                    onActiveChange: (name: string) => void, service: () => ShaderStatus) {
   const panel = document.createElement("details");
   panel.className = "param-group shader-lab";
   panel.innerHTML = `
@@ -15,6 +15,7 @@ export function buildShaderLabPanel(container: HTMLElement, viewport: GlViewport
     <div class="shader-lab-body">
       <textarea aria-label="Shader 效果描述" maxlength="1200" rows="2"
         placeholder="例如：90 年代绿屏 CRT 示波器，带细扫描线"></textarea>
+      <label class="shader-actions"><input type="checkbox" class="shader-vision"> 附带原图视觉分析（更懂构图，但耗时较长）</label>
       <div class="shader-actions">
         <button type="button" class="btn btn-primary shader-generate">生成 Shader</button>
         <button type="button" class="btn shader-cancel" hidden>取消本次请求</button>
@@ -49,6 +50,7 @@ export function buildShaderLabPanel(container: HTMLElement, viewport: GlViewport
   container.append(panel);
   const intent = panel.querySelector<HTMLTextAreaElement>('textarea[aria-label="Shader 效果描述"]')!;
   const editor = panel.querySelector<HTMLTextAreaElement>('textarea[aria-label="GLSL 源码"]')!;
+  const vision = panel.querySelector<HTMLInputElement>(".shader-vision")!;
   const generate = panel.querySelector<HTMLButtonElement>(".shader-generate")!;
   const cancel = panel.querySelector<HTMLButtonElement>(".shader-cancel")!;
   const progress = panel.querySelector<HTMLProgressElement>(".shader-progress")!;
@@ -171,14 +173,16 @@ export function buildShaderLabPanel(container: HTMLElement, viewport: GlViewport
     const updateTimer = () => { generate.textContent = `生成中…（已耗时 ${Math.floor(elapsed())}s）`; };
     updateTimer();
     timer = window.setInterval(updateTimer, 250);
-    message(presetId ? "正在载入模板…" : `正在请求 ${model()} 编写 GLSL…`);
+    const { model, timeout_seconds } = service();
+    message(presetId ? "正在载入模板…" : `正在请求 ${model || "离线模板匹配"} 编写 GLSL…`);
     setLog("");
     try {
-      const image = presetId ? null : viewport.captureAiContext();
-      const payload = { intent: text, image_stats: image?.imageStats, image_data_url: image?.imageDataUrl };
+      const image = presetId ? null : viewport.captureAiContext(vision.checked);
+      const payload = { intent: text, image_stats: image?.imageStats ?? undefined,
+        image_data_url: image?.imageDataUrl ?? undefined };
       let next = await api.aiShader({
         ...payload, preset_id: presetId, current_code: presetId ? undefined : proposal?.glsl_code,
-      }, controller.signal);
+      }, controller.signal, timeout_seconds);
       let validationRepairs = 0;
       for (let repairs = 0; ; repairs++) {
         // 清除或较新的请求可以使旧结果失效，失效的回包不会替换画布。
@@ -212,7 +216,7 @@ export function buildShaderLabPanel(container: HTMLElement, viewport: GlViewport
         setLog(result.errorLog);
         message(`检测到 GLSL 错误，正在自动修复 (${repairs + 1}/2)…`);
         next = await api.aiShader({ ...payload, current_code: next.glsl_code,
-          compile_error: result.errorLog.slice(0, 4000), allow_offline_fallback: false }, controller.signal);
+          compile_error: result.errorLog.slice(0, 4000), allow_offline_fallback: false }, controller.signal, timeout_seconds);
       }
     } catch (error) {
       if (activeRequest === controller && !controller.signal.aborted) {

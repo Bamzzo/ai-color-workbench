@@ -59,7 +59,7 @@ Tkinter ── RenderPipeline / 桌面任务队列 ── 原生预览、媒体�
 - **在线 AI 校验。** 配置键为 `AI_API_KEY`，`DEEPSEEK_API_KEY` 是兼容名，示例配置使用 `deepseek-flash`。适用的兼容接口请求 `response_format={"type":"json_object"}`。MiniMax 走独立请求字段，由本地验证结构。提示词要求完整参数文档，接着由本地按 Draft 2020-12 校验版本、字段、类型与范围。严格 JSON 路径拒绝重复键、布尔值充当数值及非有限值，校验后的参数统一归一化。客户端会在预算内处理可重试错误并允许一次格式修复；无密钥或启用 `AI_OFFLINE_ONLY` 时直接用离线 provider。Web 请求允许在捕获 `AIError` 后退回离线解析，在线失败后的等待时间取决于此前的尝试。[示例配置](../.env.example) · [provider 工厂](../ai/provider.py) · [在线客户端](../ai/deepseek.py) · [参数 Schema](../schemas/color_params.v2.schema.json) · [API 回退](../api/server.py)
 - **多模态 AI 输入。** `POST /api/ai/propose` 除 `intent`、`current_params` 外，可接收原图 `image_stats`、最长边 256 px 的 JPEG `image_data_url`、当前五项 `post_fx` 和离线回退开关。前端从原图或当前视频帧生成统计与缩略图。MiniMax-M4 等 OpenAI 兼容视觉模型可同时处理文字和图像；若服务不接受图像，则本轮请求退回仅文本加原图统计，后端错误时可由 API 选择离线规则。实际采用哪个 provider、是否联网和回退结果应以运行配置及响应字段为准。[上下文生成](../frontend/src/core/image_context.ts) · [请求体与 API 回退](../api/server.py) · [图像请求与重试](../ai/deepseek.py) · [MiniMax 示例配置](../.env.example)
 - **空间后处理契约。** `post_fx` 与 16 维 `ColorParams v2` 并列，不扩展其 Schema。键为 `bloom`（[0,1]）及 `cel_bands`、`cel_edge`、`aberration`、`vignette`（各 [0,100]）。离线和在线意图处理器只修改明确提出的效果，并钳制值；整体三渲二或赛博朋克意图可触发对应的配套效果，单独调色阶、保留或关闭语句维持其单项语义。[范围与归一化](../app/post_fx.py) · [意图匹配](../ai/post_fx_intent.py) · [在线处理](../ai/deepseek.py) · [回归测试](../tests/test_ai.py)
-- **AI 请求直连。** `AI_DIRECT_DOMAINS` 默认按精确主机名匹配 `api.minimaxi.com`、`api.minimax.chat`、`api.minimax.cn`、`api.deepseek.com`。目标命中名单或启用 `AI_BYPASS_PROXY` 时，httpx 显式使用 `trust_env=False`。Shader 的独立读时限由 `AI_SHADER_TIMEOUT_S` 控制，默认 90 秒。服务日志记录请求代号、阶段、耗时和失败分类。[配置与主机匹配](../ai/provider.py) · [HTTP 客户端](../ai/deepseek.py) · [Shader 生成日志](../ai/shader_lab.py)
+- **AI 请求直连。** `AI_DIRECT_DOMAINS` 默认按精确主机名匹配 `api.minimaxi.com`、`api.minimax.chat`、`api.minimax.cn`、`api.deepseek.com`。目标命中名单或启用 `AI_BYPASS_PROXY` 时，httpx 显式使用 `trust_env=False`。Shader 流的空闲读取上限为 45 秒，`AI_SHADER_TIMEOUT_S` 配置单次 Shader API 请求总时限，默认 180 秒，覆盖兼容重试和后端校验修复。Vite 代理及浏览器请求默认留 200 秒，较大的总时限配置会相应提高两层等待预算。[配置与主机匹配](../ai/provider.py) · [HTTP 客户端](../ai/deepseek.py) · [Vite 代理](../frontend/vite.config.ts) · [浏览器 API](../frontend/src/services/api_client.ts)
 - **离线 AI 规则。** `OfflineProvider` 先尝试识别显式数字，至少命中两个数值字段时合并到当前参数并钳制。其余路径结合风格模板、修饰词和参数词。在方向判断中检查参数名两侧各 6 个字符的窗口。程度词使用小步长（曝光 0.25 EV，其余常规规则 15），普通方向使用标准步长（0.40 EV、25），极值词可吸附到参数端点。未识别到有效指令时保留当前参数。0.47 ms 是 24 条指令中的离线 provider 平均用时。[离线解析](../ai/offline.py) · [实测报告](../runtime/benchmark_results/benchmark_report.md)
 
 ## 三、计算机图形学技术
@@ -207,7 +207,7 @@ Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次�
 
 ### 3.6 AI Shader 合成、安检与原生导出
 
-用户描述、可选原图统计与 JPEG 缩略图由 `POST /api/ai/shader` 发给配置的模型。编辑或修复时可携带 `current_code`，修复再附 `compile_error`。提案包含 `name`、`description`、`glsl_code`、`params` 和 `uses_time`，其中 `params` 有 1–4 组滑杆，记录 `index`、`label`、`min`、`max`、`default`、`value`。前端通过 uniform 调整参数和混合强度，支持冻结动画时钟。[API 请求体](../api/server.py) · [提案校验](../ai/shader_lab.py) · [实验室交互](../frontend/src/components/shader_lab_panel.ts)
+用户描述与可用的原图影调统计通过 `POST /api/ai/shader` 发送。实验室默认只采集统计，用户勾选「附带原图视觉分析」才编码并提交 JPEG 缩略图，后端在配置多模态时转发。编辑或修复时可携带 `current_code`，修复再附 `compile_error`。提案包含 `name`、`description`、`glsl_code`、`params` 和 `uses_time`，其中 `params` 有 1–4 组滑杆，记录 `index`、`label`、`min`、`max`、`default`、`value`。前端通过 uniform 调整参数和混合强度，支持冻结动画时钟。[API 请求体](../api/server.py) · [提案校验](../ai/shader_lab.py) · [实验室交互](../frontend/src/components/shader_lab_panel.ts)
 
 纯函数入口签名如下。源码只能包含函数定义，`uv` 为左上原点，`texSize` 为输入尺寸，`uTime` 的单位为秒。Python 和 TypeScript 分别检查源码长度（最多 8192 字符）、入口签名、禁止语法与调用图。禁止预处理、`while`、`do`、`discard`、`gl_FragCoord` 等 `gl_` 变量及递归。带花括号的整数 `for` 支持负起点与正整数步进，限制单循环 48 次、嵌套两层、每像素估算循环 320 步及函数调用 1024 次，循环体不可写回计数器。驱动负责最终 GLSL 类型检查、编译和链接。[Python 安检](../ai/shader_sandbox.py) · [TypeScript 安检](../frontend/src/core/shader_sandbox.ts)
 
@@ -215,7 +215,7 @@ Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次�
 vec3 applyCustomFx(sampler2D uTex, vec2 uv, vec2 texSize, float uTime, vec4 uParams)
 ```
 
-服务先剥离模型开头完整的 `<think>` 块及外层 Markdown 围栏，再解析严格 JSON。解析或静态校验失败可补发一次修复请求。前端执行 WebGL2 编译或链接，失败时最多发出两轮模型修复请求，原有效果保留到新程序通过。接口通过 `source` 区分 `online`、`offline_preset`、`error`，失败返回 `error_code` 与 `fallback_reason`，覆盖网络/TLS、超时、限流、JSON 和静态安检等问题。没有密钥或强制离线时，只有明确命中模板关键词才会自动应用。五个预验证模板也可手动加载，分别是 CRT 电视、Kuwahara 油画、漫画半调网点、红外热成像和 VHS 故障。[生成、模板与 JSON 处理](../ai/shader_lab.py) · [分类诊断](../api/server.py) · [模板与导出测试](../tests/test_engine.py)
+模型依次输出元数据 `json` 和多行源码 `glsl` 两个 Markdown 代码块。后端以 SSE 聚合正文增量，也接受服务直接返回普通 JSON；剥离正文开头的完整 `<think>` 块后，优先解析双块，同时兼容旧的单对象。Shader 模型、输出预算与推理档位可分别通过 `AI_SHADER_MODEL`、`AI_SHADER_MAX_TOKENS`、`AI_SHADER_REASONING_EFFORT` 配置。服务以 HTTP 400 拒绝推理档位字段时，客户端移除该字段并重试一次。解析或静态校验失败可在该请求剩余时间内补发一次修复。前端执行 WebGL2 编译或链接，失败时最多发出两轮独立的模型修复请求，原有效果保留到新程序通过。接口通过 `source` 区分 `online`、`offline_preset`、`error`，失败返回 `error_code` 与 `fallback_reason`。没有密钥或强制离线时，只有明确命中模板关键词才会自动应用。五个预验证模板也可手动加载，分别是 CRT 电视、Kuwahara 油画、漫画半调网点、红外热成像和 VHS 故障。[生成与模板](../ai/shader_lab.py) · [流式读取](../ai/deepseek.py) · [分类诊断](../api/server.py) · [模板与导出测试](../tests/test_engine.py)
 
 静图导出捕获已应用的 `custom_shader` 源码、混合系数、滑杆值和最近渲染时间。Python 再做静态校验，将源码写入任务目录中的 `custom_fx.glsl`，请求 JSON 通过 `custom_shader_path`、`custom_mix`、`custom_time`、`custom_p0` 到 `custom_p3` 传递文件路径和数值。worker 检查规范化后的源码文件位置及长度，将函数注入 `custom_fx_wrapper.frag`，在标准后处理完成后进行一次动态合成。共用包装器对 NaN/Inf 回退到底图 RGB，混合结果钳制到 $[0,1]$，底图 Alpha 直通。最终 PNG 无损编码回读的 RGBA8。[导出快照](../frontend/src/components/shader_lab_panel.ts) · [文件桥接](../app/engine_client.py) · [路径核验](../engine/main.cpp) · [原生合成](../engine/gl_renderer.cpp) · [共享包装器](../shaders/custom_fx_wrapper.frag)
 
@@ -235,7 +235,7 @@ vec3 applyCustomFx(sampler2D uTex, vec2 uv, vec2 texSize, float uTime, vec4 uPar
 | [3D 色彩立方体与取样向量](screenshots/04-3d-cube-probe.png) | 在 2D 色卡上 Shift+点击钉住蓝色色块，再跳转到 3D 查看原色与 LUT 映射色。 |
 | [R 轴 2D LUT 切片](screenshots/05-2d-lut-slices.png) | 展开 33 张 R 轴切片，矩阵排列并显示纹素探针读数。 |
 | [三渲二、晕光与矢量示波器](screenshots/06-ta-fx-vectorscope.png) | 展示彩色场景的三渲二与晕光效果，以及带肤色参考线的 $Cb$–$Cr$ 示波器。 |
-| [AI Shader 实验室](screenshots/07-ai-shader-lab.png) | 1440×900 实机截取。MiniMax-M4 在线生成雨夜水波折射，编译后冻结当前帧，展示生效徽章、两个动态参数及 GLSL 源码抽屉。 |
+| [AI Shader 实验室](screenshots/07-ai-shader-lab.png) | 1440×900 实机截取。MiniMax-M4 在默认只附影调统计的模式下生成「冬夜结霜玻璃」，面板显示 70.3 秒编译通过。画面冻结在已生效的动画帧，右侧展示霜量、折射滑杆和展开的 GLSL 源码。 |
 
 ## 五、五维定量实验与验收证据
 
@@ -308,7 +308,14 @@ vec3 applyCustomFx(sampler2D uTex, vec2 uv, vec2 texSize, float uTime, vec4 uPar
 
 2026-11-20 的 JSON 记录 `passed=18`、`total=18`。它记录四角 Alpha 全为 0，滚轮缩放 100% → 108%，静图 `minFilter=9987`（`0x2703`），直方图彩色像素 2,236、垂直跨度约 97.27%。Bloom 从 0% 调到 80% 时，该场景中央采样区域的 RGB 通道均值从约 124.21 升到 224.79，记录是亮度读数。D1/D2 在脚本中跳过视频后仍标记通过，F1/F2/F3 写入手工或单测说明的占位结果。该矩阵未存档实测的 Bloom 播放 FPS，部分界面条目的断言也仅检查状态或元素可见性。[阶段七原始结果](../runtime/benchmark_results/stage7_acceptance_matrix.json) · [验收脚本](../tools/acceptance_stage7_matrix.py) · [验收说明](STAGE7_ACCEPTANCE_REPORT.md)
 
-2026-12-07 封版复跑 `.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -q`，**240 项通过，79.650 s**。前端 `npm run build` 通过 TypeScript 检查和 Vite 生产构建。同日 CMake 重编的 `build-arm64/Release/render_worker.exe` 为 365,056 字节，时间戳 11:20:01（UTC+8），`--selftest` 在 Mesa/D3D12 的 OpenGL 4.1 Core 下通过。五维数据仍来自 2026-11-18 归档。[测试源目录](../tests/) · [前端构建命令](../frontend/package.json) · [Worker 查找规则](../app/paths.py)
+2026-12-07 封版复跑 `.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -q`，**247 项通过，用时 52.536 s**。前端 `npm run build` 通过 TypeScript 检查和 Vite 生产构建。Release Worker `build-arm64/Release/render_worker.exe` 为 365,056 字节，时间戳 **2026-12-07 11:20:01（UTC+8）**，`--selftest` 在 Mesa/D3D12 的 OpenGL 4.1 Core 下通过。五维数据仍来自 2026-11-18 归档。[测试源目录](../tests/) · [前端构建命令](../frontend/package.json) · [Worker 查找规则](../app/paths.py)
+
+SSE 实机验收使用 MiniMax-M4 与内置示例图。以下耗时从浏览器点击生成计至流程结束，两条指令均未附带原图。两段源码实际应用到 WebGL2 画布，并通过静图接口由 C++ worker 导出 1600×1000 PNG。[流式读取](../ai/deepseek.py) · [实验室与编译修复](../frontend/src/components/shader_lab_panel.ts) · [原生导出接口](../api/server.py)
+
+| 指令 | 耗时 | GLSL 行数 | 参数滑杆 | 验收结果 |
+| --- | ---: | ---: | ---: | --- |
+| 光学十字星芒＋胶片红光晕 | 58.38 s | 68 | 4 | 首轮生成后一次编译通过。 |
+| 冬夜结霜玻璃橱窗（含 `uTime`） | 151.38 s | 96 | 4 | 首轮耗尽 8192 token 预算，输出校验修复一轮后一次编译通过。时间冻结通过。 |
 
 ### 5.7 静图后处理导出与 WebGL2 像素对照
 

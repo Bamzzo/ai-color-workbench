@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import io
@@ -30,6 +31,8 @@ from .provider import AIError, AIConfig, Proposal, summary_from_params
 LOGGER = logging.getLogger("ai_color.ai")
 SHADER_LOGGER = logging.getLogger("uvicorn.error.shader")
 MAX_RESPONSE_BYTES = 64 * 1024
+MAX_SHADER_STREAM_BYTES = 4 * 1024 * 1024
+SHADER_IDLE_SECONDS = 45.0
 MAX_IMAGE_URL_CHARS = 30 * 1024
 JPEG_DATA_PREFIX = "data:image/jpeg;base64,"
 
@@ -50,6 +53,77 @@ def _thumbnail_url(value: str | None) -> str | None:
 
 class _ImageUnsupported(Exception):
     pass
+
+
+def _chat_event(data: object, with_image: bool) -> dict:
+    if not isinstance(data, dict):
+        raise AIError("SHADER_JSON", "模型响应事件须为 JSON 对象")
+    status = data.get("base_resp")
+    if isinstance(status, dict) and status.get("status_code") not in (None, 0):
+        if with_image and _image_unsupported(str(status.get("status_msg", ""))):
+            raise _ImageUnsupported()
+        code = status["status_code"]
+        raise AIError("AI_NETWORK", f"模型服务失败（状态码 {code if type(code) is int else '未知'}）")
+    if data.get("error"):
+        raise AIError("AI_NETWORK", "模型服务返回错误事件")
+    choices = data.get("choices")
+    return choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+
+
+def _shader_json(raw: bytes) -> object:
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise AIError("SHADER_JSON", f"服务响应不是合法 JSON：{exc}") from exc
+
+
+async def _shader_stream(response: httpx.Response, with_image: bool) -> tuple[str, str | None]:
+    """按 SSE 事件边界解码，原始流和最终文本分别限长。"""
+    pending = bytearray()
+    event_lines: list[bytes] = []
+    parts: list[str] = []
+    wire_bytes = content_bytes = 0
+    finish = None
+
+    def consume_event() -> bool:
+        nonlocal finish, content_bytes
+        if not event_lines:
+            return False
+        event = b"\n".join(event_lines)
+        event_lines.clear()
+        if event.strip() == b"[DONE]":
+            return True
+        choice = _chat_event(_shader_json(event), with_image)
+        reason = choice.get("finish_reason")
+        if isinstance(reason, str):
+            finish = reason
+        delta = choice.get("delta")
+        content = delta.get("content") if isinstance(delta, dict) else None
+        if isinstance(content, str) and content:
+            content_bytes += len(content.encode("utf-8", errors="replace"))
+            if content_bytes > MAX_RESPONSE_BYTES:
+                raise AIError("SHADER_JSON", "模型正文超过 64 KiB 限制")
+            parts.append(content)
+        return False
+
+    async for chunk in response.aiter_bytes():
+        wire_bytes += len(chunk)
+        if wire_bytes > MAX_SHADER_STREAM_BYTES:
+            raise AIError("SHADER_JSON", "模型流超过 4 MiB 限制")
+        pending.extend(chunk)
+        lines = pending.split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            line = line.rstrip(b"\r")
+            if line.startswith(b"data:"):
+                event_lines.append(bytes(line[5:].removeprefix(b" ")))
+            elif not line and consume_event():
+                return "".join(parts), finish
+    if pending.startswith(b"data:"):
+        event_lines.append(bytes(pending[5:].removeprefix(b" ")).rstrip(b"\r"))
+    if not consume_event() and finish is None:
+        raise AIError("AI_NETWORK", "模型事件流在完成前关闭")
+    return "".join(parts), finish
 
 
 def _image_unsupported(detail: str) -> bool:
@@ -83,6 +157,7 @@ class DeepSeekProvider:
         self.model = config.model
         # Dependency injection for fault-injection tests.
         self._transport = transport
+        self._shader_reasoning_rejected = False
 
     def generate(
         self,
@@ -237,11 +312,10 @@ class DeepSeekProvider:
 
     def _post(
         self, messages: list[dict], remaining: float, request_id: str, with_image: bool,
-        *, token_budget: int = 1200, shader: bool = False,
+        *, token_budget: int = 1200,
     ) -> str:
         cfg = self.config
-        read_limit = cfg.shader_timeout_seconds if shader else cfg.timeout_seconds
-        read_timeout = max(0.1, min(read_limit, remaining))
+        read_timeout = max(1.0, min(cfg.timeout_seconds, remaining))
         connect_timeout = max(1.0, min(cfg.connect_timeout_seconds, remaining))
         pool_timeout = max(0.5, min(cfg.pool_timeout_seconds, remaining))
         timeout = httpx.Timeout(
@@ -291,7 +365,7 @@ class DeepSeekProvider:
                             and _image_unsupported(snippet.decode("utf-8", errors="replace"))
                         ):
                             raise _ImageUnsupported()
-                        raise self._status_error(status, b"" if with_image or shader else snippet)
+                        raise self._status_error(status, b"" if with_image else snippet)
 
                     body = bytearray()
                     for chunk in response.iter_bytes():
@@ -301,27 +375,15 @@ class DeepSeekProvider:
         except AIError:
             raise
         except httpx.TimeoutException as exc:
-            if shader:
-                phase = {
-                    httpx.ConnectTimeout: "建立连接", httpx.ReadTimeout: "读取模型响应",
-                    httpx.WriteTimeout: "发送请求", httpx.PoolTimeout: "等待连接",
-                }.get(type(exc), "等待模型")
-                raise _Retryable("SHADER_TIMEOUT", f"{phase}超时（上限 {read_limit:g}s，实际读时限 {read_timeout:.1f}s）") from exc
             raise _Retryable("AI_NETWORK", "网络超时") from exc
         except httpx.NetworkError as exc:
-            if shader:
-                raise _Retryable("AI_NETWORK", f"模型服务连接失败（{type(exc).__name__}）") from exc
             raise _Retryable("AI_NETWORK", f"网络错误: {exc}") from exc
         except httpx.HTTPError as exc:
-            if shader:
-                raise _Retryable("AI_NETWORK", f"与模型服务的 HTTP 通信失败（{type(exc).__name__}）") from exc
             raise _Retryable("AI_NETWORK", f"HTTP 客户端错误: {exc}") from exc
 
         try:
             data = json.loads(bytes(body).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if shader:
-                raise AIError("SHADER_JSON", f"服务响应不是合法 JSON：{exc}") from exc
             raise AIError("AI_SCHEMA", "模型响应不是合法 JSON") from exc
         if cfg.provider == "minimax" and isinstance(data, dict):
             status = data.get("base_resp")
@@ -336,13 +398,78 @@ class DeepSeekProvider:
             raise AIError("AI_SCHEMA", "模型响应缺少 choices[0].message.content") from exc
         if not isinstance(content, str):
             raise AIError("AI_SCHEMA", "模型 content 不是字符串")
-        if shader:
-            finish = choice.get("finish_reason")
-            SHADER_LOGGER.info("shader id=%s content_chars=%d finish=%s", request_id, len(content),
-                               finish if finish in ("stop", "length", "content_filter") else "other")
-            if not content.strip() and finish == "length":
-                raise AIError("SHADER_JSON", "模型达到输出预算，未返回 GLSL JSON")
         return content
+
+    async def post_shader(self, messages: list[dict], remaining: float, request_id: str, with_image: bool) -> str:
+        cfg = self.config
+        timeout = httpx.Timeout(SHADER_IDLE_SECONDS, connect=cfg.connect_timeout_seconds, pool=cfg.pool_timeout_seconds)
+        payload = {"model": cfg.effective_shader_model, "messages": messages, "stream": True}
+        if cfg.provider == "minimax":
+            payload["max_completion_tokens"] = cfg.shader_max_tokens
+        else:
+            payload.update(max_tokens=cfg.shader_max_tokens, temperature=cfg.temperature)
+        if cfg.shader_reasoning_effort and not self._shader_reasoning_rejected:
+            payload["reasoning_effort"] = cfg.shader_reasoning_effort
+        headers = {"Authorization": f"Bearer {cfg.api_key}", "Accept": "text/event-stream, application/json"}
+        try:
+            async with asyncio.timeout(remaining):
+                async with httpx.AsyncClient(timeout=timeout, headers=headers, follow_redirects=False,
+                                             transport=self._transport, trust_env=cfg.trust_env_proxy) as client:
+                    content, finish = await self._read_shader_reply(client, payload, with_image, request_id)
+        except TimeoutError as exc:
+            raise AIError("SHADER_TIMEOUT", f"Shader 请求达到 {cfg.shader_timeout_seconds:g}s 总时限") from exc
+        except httpx.ReadTimeout as exc:
+            raise AIError("SHADER_TIMEOUT", f"模型响应连续 {SHADER_IDLE_SECONDS:g}s 未收到新数据") from exc
+        except httpx.TimeoutException as exc:
+            raise AIError("SHADER_TIMEOUT", f"模型服务连接或发送超时（{type(exc).__name__}）") from exc
+        except httpx.HTTPError as exc:
+            raise AIError("AI_NETWORK", f"与模型服务的 HTTP 通信失败（{type(exc).__name__}）") from exc
+        SHADER_LOGGER.info("shader id=%s content_chars=%d finish=%s", request_id, len(content),
+                           finish if finish in ("stop", "length", "content_filter") else "other")
+        if finish == "length":
+            raise AIError("SHADER_JSON", "模型达到输出预算，Shader 正文可能被截断")
+        return content
+
+    async def _read_shader_reply(self, client: httpx.AsyncClient, payload: dict, with_image: bool,
+                                 request_id: str) -> tuple[str, str | None]:
+        url = self.config.base_url + "/chat/completions"
+        while True:
+            async with client.stream("POST", url, json=payload) as response:
+                status = response.status_code
+                if status != 200:
+                    snippet = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        snippet.extend(chunk[:2048 - len(snippet)])
+                        if len(snippet) >= 2048:
+                            break
+                    detail = snippet.decode("utf-8", errors="replace").lower()
+                    if status == 400 and "reasoning_effort" in detail and "reasoning_effort" in payload:
+                        payload.pop("reasoning_effort")
+                        self._shader_reasoning_rejected = True
+                        SHADER_LOGGER.info("shader id=%s reasoning_effort rejected; retrying without it", request_id)
+                        continue
+                    if with_image and (status == 415 or status in (400, 422) and _image_unsupported(detail)):
+                        raise _ImageUnsupported()
+                    raise self._status_error(status, b"")
+                if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() == "text/event-stream":
+                    SHADER_LOGGER.info("shader id=%s upstream=SSE", request_id)
+                    return await _shader_stream(response, with_image)
+
+                SHADER_LOGGER.info("shader id=%s upstream=JSON", request_id)
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    body.extend(chunk)
+                    if len(body) > MAX_RESPONSE_BYTES:
+                        raise AIError("SHADER_JSON", "模型响应超过 64 KiB 限制")
+                choice = _chat_event(_shader_json(body), with_image)
+                message = choice.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                finish = choice.get("finish_reason")
+                if content is None and finish == "length":
+                    return "", finish
+                if not isinstance(content, str):
+                    raise AIError("SHADER_JSON", "模型响应缺少 choices[0].message.content")
+                return content, finish
 
     @staticmethod
     def _status_error(status: int, body: bytes) -> Exception:

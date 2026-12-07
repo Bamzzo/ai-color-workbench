@@ -1,10 +1,12 @@
 """实验室的静态边界、在线请求和离线降级回归。"""
 
+import asyncio
 import base64
 import io
 import json
 import os
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import httpx
@@ -12,7 +14,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from ai.deepseek import DeepSeekProvider
-from ai.provider import AIConfig, load_config
+from ai.provider import AIConfig, AIError, load_config
 from ai.shader_lab import PRESETS, SIGNATURE, generate_shader, normalize_export, offline_shader
 from ai.shader_sandbox import validate_shader
 from api.server import app
@@ -25,6 +27,26 @@ def shader(body: str) -> str:
 
 def response(document: dict) -> httpx.Response:
     return httpx.Response(200, json=_chat_response(json.dumps(document)))
+
+
+def split_reply(proposal: dict) -> str:
+    metadata = {key: proposal[key] for key in ("name", "description", "uses_time", "params")}
+    return "```json\n" + json.dumps(metadata, ensure_ascii=False) + "\n```\n```glsl\n" + proposal["glsl_code"] + "\n```"
+
+
+class ChunkStream(httpx.AsyncByteStream):
+    def __init__(self, chunks, *, delay=0):
+        self.chunks = chunks
+        self.delay = delay
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            await asyncio.sleep(self.delay)
+            yield chunk
+
+    async def aclose(self):
+        self.closed = True
 
 
 class ShaderSandboxTests(unittest.TestCase):
@@ -127,18 +149,18 @@ class ShaderApiTests(unittest.TestCase):
         self.assertEqual(data["glsl_code"], proposal["glsl_code"])
         self.assertEqual(len(fake.requests), 1)
 
-    def test_validation_retry_has_its_own_read_budget(self):
+    def test_validation_retry_shares_the_hard_deadline(self):
         clock = 0.0
         proposal = offline_shader("", "crt")
 
-        def post(*args, **kwargs):
+        async def post(*args):
             nonlocal clock
-            self.assertEqual(args[1], 90)
+            self.assertEqual(args[1], 180 - clock)
             clock += 89
             return "{}" if clock == 89 else json.dumps(proposal)
 
         with patch("ai.shader_lab.time.monotonic", side_effect=lambda: clock), patch(
-            "ai.shader_lab.DeepSeekProvider._post", side_effect=post,
+            "ai.shader_lab.DeepSeekProvider.post_shader", side_effect=post,
         ) as client:
             result = generate_shader(AIConfig(api_key="fixture"), "CRT")
         self.assertEqual(client.call_count, 2)
@@ -158,10 +180,98 @@ class ShaderApiTests(unittest.TestCase):
             with self.subTest(url=url, bypass=bypass):
                 fake = FakeTransport([response(offline_shader("", "crt"))])
                 config = AIConfig(api_key="fixture", base_url=url, bypass_proxy=bypass, shader_timeout_seconds=96)
-                with patch("ai.deepseek.httpx.Client", wraps=httpx.Client) as client:
+                with patch("ai.deepseek.httpx.AsyncClient", wraps=httpx.AsyncClient) as client:
                     generate_shader(config, "CRT", transport=fake.transport())
                 self.assertIs(client.call_args.kwargs["trust_env"], trusted)
-                self.assertAlmostEqual(client.call_args.kwargs["timeout"].read, 96, delta=1)
+                self.assertEqual(client.call_args.kwargs["timeout"].read, 45)
+
+    def test_split_reply_with_plain_glsl_and_json_metadata(self):
+        proposal = offline_shader("", "glitch")
+        proposal["description"] = '保留 "引号"\n和换行'
+        text = "<think>内部推理</think>\n" + split_reply(proposal)
+        fake = FakeTransport([httpx.Response(200, json=_chat_response(text))])
+        result = generate_shader(AIConfig(api_key="fixture"), "动态 VHS", transport=fake.transport())
+        self.assertEqual(result["description"], proposal["description"])
+        self.assertEqual(result["glsl_code"], proposal["glsl_code"])
+        self.assertTrue(result["uses_time"])
+
+    def test_sse_aggregates_chunks_and_does_not_append_reasoning(self):
+        proposal = offline_shader("", "crt")
+        text = split_reply(proposal)
+        events = [dict(choices=[dict(delta=dict(reasoning_content="推理内容"))])]
+        events.extend(dict(choices=[dict(delta=dict(content=text[i:i + 101]))]) for i in range(0, len(text), 101))
+        events += [dict(choices=[dict(delta={}, finish_reason="stop")]), dict(choices=[], usage={})]
+        wire = b": keep-alive\r\n\r\n" + b"".join(
+            ("data: " + json.dumps(event, ensure_ascii=False) + "\r\n\r\n").encode() for event in events
+        ) + b"data: [DONE]\r\n\r\n"
+        stream = ChunkStream(wire[i:i + 7] for i in range(0, len(wire), 7))
+        fake = FakeTransport([httpx.Response(200, headers={"content-type": "text/event-stream; charset=utf-8"}, stream=stream)])
+        result = generate_shader(AIConfig(api_key="fixture"), "CRT", transport=fake.transport())
+        self.assertEqual(result["glsl_code"], proposal["glsl_code"])
+        self.assertTrue(stream.closed)
+
+    def test_continuing_stream_is_closed_at_hard_deadline(self):
+        stream = ChunkStream([b": heartbeat\n\n"] * 100, delay=0.01)
+        fake = FakeTransport([httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)])
+        client = DeepSeekProvider(AIConfig(api_key="fixture", shader_timeout_seconds=2), fake.transport())
+        with self.assertRaisesRegex(AIError, "2s 总时限") as error:
+            asyncio.run(client.post_shader([], 0.05, "test", False))
+        self.assertEqual(error.exception.code, "SHADER_TIMEOUT")
+        self.assertTrue(stream.closed)
+
+    def test_shader_read_timeout_reports_idle_limit(self):
+        fake = FakeTransport([httpx.ReadTimeout("fixture")])
+        with self.assertRaisesRegex(AIError, "45s 未收到新数据"):
+            generate_shader(AIConfig(api_key="fixture"), "CRT", transport=fake.transport())
+
+    def test_shader_overrides_and_reasoning_rejection_only_retry_once(self):
+        settings = {"AI_MODEL":"color-model", "AI_SHADER_MODEL":"code-model",
+                    "AI_SHADER_MAX_TOKENS":"9100", "AI_SHADER_REASONING_EFFORT":"minimal"}
+        with patch.dict(os.environ, settings, clear=True):
+            config = load_config(os.devnull)
+        def reject():
+            return httpx.Response(400, json={"error": {"message": "Unsupported field reasoning_effort"}})
+
+        ready = response(offline_shader("", "crt"))
+        for provider, budget_key in (("minimax", "max_completion_tokens"), ("deepseek", "max_tokens")):
+            shader_config = replace(config, provider=provider, api_key="fixture")
+            fake = FakeTransport([reject(), ready])
+            result = generate_shader(shader_config, "CRT", transport=fake.transport())
+            sent, retried = [json.loads(req.content) for req in fake.requests]
+            self.assertEqual(result["model"], "code-model")
+            self.assertEqual(config.model, "color-model")
+            self.assertTrue(sent["stream"])
+            self.assertEqual(sent[budget_key], 9100)
+            self.assertEqual(sent["reasoning_effort"], "minimal")
+            self.assertNotIn("response_format", sent)
+            self.assertNotIn("reasoning_effort", retried)
+            fake = FakeTransport([reject(), reject()])
+            with self.assertRaisesRegex(AIError, "HTTP 400"):
+                generate_shader(shader_config, "CRT", transport=fake.transport())
+            self.assertEqual(len(fake.requests), 2)
+
+    def test_reasoning_rejection_is_remembered_during_output_repair(self):
+        ready = response(offline_shader("", "crt"))
+        fake = FakeTransport([httpx.Response(400, text="reasoning_effort is unsupported"), response({}), ready])
+        result = generate_shader(AIConfig(api_key="fixture"), "CRT", transport=fake.transport())
+        sent = [json.loads(req.content) for req in fake.requests]
+        self.assertEqual([payload.get("reasoning_effort") for payload in sent], ["low", None, None])
+        self.assertEqual(result["validation_repairs"], 1)
+
+    def test_default_shader_request_uses_text_and_stats_without_image(self):
+        config = AIConfig(api_key="fixture", multimodal=True)
+        fake = FakeTransport([response(offline_shader("", "crt"))])
+        with patch("api.server.load_config", return_value=config), patch(
+            "ai.shader_lab.DeepSeekProvider", side_effect=lambda cfg, _: DeepSeekProvider(cfg, fake.transport()),
+        ):
+            result = self.client.post("/api/ai/shader", json={
+                "intent": "CRT", "image_stats": {"mean_luma": 0.5},
+            }).json()["data"]
+        request = json.loads(fake.requests[0].content)
+        self.assertIsInstance(request["messages"][1]["content"], str)
+        self.assertIn("原图统计", request["messages"][1]["content"])
+        self.assertNotIn("image_url", fake.requests[0].content.decode())
+        self.assertEqual(result["image_context"], "stats")
 
     def test_repair_request_carries_source_log_and_clamps_ai_reply(self):
         document = offline_shader("", "crt")

@@ -418,13 +418,13 @@ export function mountWorkbench(host: HTMLElement): void {
     presetGrid.clearActive();
   });
   const syncTaPanel = buildTaPanel(paramScroll, (key, value, commit) => store.setTa(key, value, commit));
-  let shaderModel = "在线模型";
-  void api.shaderStatus().then(info => { shaderModel = info.model || "离线模板匹配"; }).catch(() => {});
+  let shaderService: Awaited<ReturnType<typeof api.shaderStatus>> = { model: "在线模型", timeout_seconds: 180 };
+  void api.shaderStatus().then(info => { shaderService = info; }).catch(() => {});
   const shaderLab = buildShaderLabPanel(paramScroll, gl, name => {
     statusShader.hidden = !name;
     statusShader.textContent = `自定义 GLSL · ${name}`;
     statusShader.title = `查看自定义 GLSL · ${name}`;
-  }, () => shaderModel);
+  }, () => shaderService);
   statusLut.addEventListener("click", () => setCompareMode("lut3d"));
   statusTa.addEventListener("click", () => {
     const taPanel = paramScroll.querySelector<HTMLDetailsElement>(".ta-panel")!;

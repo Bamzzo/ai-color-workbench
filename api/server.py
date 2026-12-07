@@ -211,7 +211,8 @@ def api_ai_shader_status() -> dict[str, Any]:
         config = load_config()
     except AIError as exc:
         return envelope.err(4111, exc.message)
-    return envelope.ok({"model": config.model if config.configured else None})
+    return envelope.ok({"model": config.effective_shader_model if config.configured else None,
+                        "timeout_seconds": config.shader_timeout_seconds})
 
 
 @app.post("/api/ai/shader")

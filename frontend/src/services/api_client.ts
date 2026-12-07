@@ -106,6 +106,11 @@ export type ShaderResult = ShaderProposal | {
   fallback_reason: string;
 };
 
+export interface ShaderStatus {
+  model: string | null;
+  timeout_seconds: number;
+}
+
 export interface CustomShaderExport {
   enabled: true;
   glsl_code: string;
@@ -186,9 +191,9 @@ export const api = {
       body: JSON.stringify({ params, size }),
     }),
 
-  shaderStatus: () => request<{ model: string | null }>("/api/ai/shader/status"),
+  shaderStatus: () => request<ShaderStatus>("/api/ai/shader/status"),
 
-  aiShader: (body: {
+  aiShader: async (body: {
     intent: string;
     current_code?: string;
     compile_error?: string;
@@ -196,13 +201,20 @@ export const api = {
     image_stats?: AiImageContext["imageStats"];
     image_data_url?: string | null;
     allow_offline_fallback?: boolean;
-  }, signal?: AbortSignal) =>
-    request<ShaderResult>("/api/ai/shader", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    }),
+  }, signal: AbortSignal, timeoutSeconds = 180): Promise<ShaderResult> => {
+    const timeout = AbortSignal.timeout(Math.max(200_000, Math.ceil((timeoutSeconds + 20) * 1000)));
+    try {
+      return await request<ShaderResult>("/api/ai/shader", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.any([signal, timeout]),
+      });
+    } catch (error) {
+      if (timeout.aborted && !signal.aborted) throw new Error("[浏览器等待超时] 未收到 Shader 服务响应");
+      throw error;
+    }
+  },
 
   uploadCube: (file: File) => {
     const form = new FormData();

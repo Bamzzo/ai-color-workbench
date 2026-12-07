@@ -633,10 +633,10 @@ export class GlViewport {
     return this.source !== null;
   }
 
-  captureAiContext(): AiImageContext | null {
+  captureAiContext(includeThumbnail = true): AiImageContext | null {
     if (!this.source) return null;
     try {
-      return sampleImageContext(this.source);
+      return sampleImageContext(this.source, includeThumbnail);
     } catch {
       // Sampling an unavailable or cross-origin frame must not block text-only grading.
       return null;

@@ -18,6 +18,7 @@ const MAX_DATA_URL_CHARS = 30 * 1024;
 
 export function sampleImageContext(
   source: HTMLImageElement | HTMLVideoElement,
+  includeThumbnail = true,
 ): AiImageContext | null {
   const video = source instanceof HTMLVideoElement;
   const width = video ? source.videoWidth : source.naturalWidth;
@@ -31,6 +32,7 @@ export function sampleImageContext(
   ctx.imageSmoothingQuality = "high";
   ctx.drawImage(source, 0, 0, SAMPLE_SIZE, SAMPLE_SIZE);
   const imageStats = summarizePixels(ctx.getImageData(0, 0, SAMPLE_SIZE, SAMPLE_SIZE).data);
+  if (!includeThumbnail) return { imageStats, imageDataUrl: null };
 
   // Keep JPEG quality fixed; reduce only dimensions if the encoded URL exceeds the cap.
   const longest = Math.max(width, height);

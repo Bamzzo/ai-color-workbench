@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -18,21 +19,27 @@ MIX_THRESHOLD = 1e-4
 LOGGER = logging.getLogger("uvicorn.error").getChild("shader")
 _THINK = re.compile(r"^<think>.*?</think>\s*", re.IGNORECASE | re.DOTALL)
 _FENCE = re.compile(r"^```(?:json)?[^\S\r\n]*\r?\n(.*?)\r?\n[ \t]*```$", re.IGNORECASE | re.DOTALL)
+_BLOCKS = re.compile(
+    r"^```json[ \t]*\r?\n(?P<metadata>.*?)\r?\n[ \t]*```\s*"
+    r"```glsl[ \t]*\r?\n(?P<code>.*?)\r?\n[ \t]*```$",
+    re.IGNORECASE | re.DOTALL,
+)
 SIGNATURE = "vec3 applyCustomFx(sampler2D uTex, vec2 uv, vec2 texSize, float uTime, vec4 uParams)"
-SYSTEM = f"""你为 WebGL2 与 OpenGL 3.3 Core 生成图像后处理 GLSL。只输出 JSON 对象，字段为
-name, description, glsl_code, params, uses_time。params 含 1~4 个参数，字段 index（0~3，唯一）、
+SYSTEM = f"""你为 WebGL2 与 OpenGL 3.3 Core 生成图像后处理 GLSL。按顺序只输出两个 Markdown 代码块。
+第一个以 ```json 开头，只放 name, description, uses_time, params。params 含 1~4 个参数，字段 index（0~3，唯一）、
 label（中文）、min、max、default、value，建议量程 0~1。uses_time 是严格布尔值。
-glsl_code 只包含函数定义，入口必须为 {SIGNATURE}。
+第二个以 ```glsl 开头，直接写多行 GLSL，只包含函数定义，入口必须为 {SIGNATURE}。
 uv 为左上原点的图像坐标，texSize 为输入纹理宽高，uTime 是秒，uParams 为滑杆值。
 需要像素坐标时用 uv * texSize，严禁 gl_FragCoord 和其他 gl_ 变量。
 只允许局部变量，禁止顶层变量、预处理、main、discard、in/out、while、do、递归。
 for 示例 for (int i = -6; i <= 6; i += 2) {{ ... }}。要求常量整数边界和花括号，每层最多 48 次，
 最多两层，逐像素总循环步数最多 320。循环体禁止写回计数器。
+安检会把循环内的每次函数调用（含 texture、数学函数及辅助函数）展开计数，每像素最多 1024 次。
 使用 GLSL 330 Core 和 GLSL ES 300 共有语法。int 与 float 混算必须先显式转换，如 float(i)。
 数组仅使用常量下标，动态查询用 if/else 选择常量；采样示例 texture(uTex, clamp(p, 0.0, 1.0)).rgb。
 动态效果须实际使用 uTime 且标记 uses_time=true。源码至多 {MAX_CODE} 字符。
-只使用底图纹理。优先用简洁计算实现用户需要的主要视觉效果。
-输出完整 JSON，源码中的换行须按 JSON 转义。不要 Markdown、思考过程或解释。"""
+只使用底图纹理。光晕或星芒用少量固定方向采样，建议总共不超过 24 次纹理读取，避免嵌套采样。
+复杂效果同样采用简洁近似，GLSL 以 40–80 行为目标，简单效果可更短。省略注释、推导和块外解释。"""
 
 # 内置模板按同一个入口编译，RGBA 混合及透明度由双端共用的包装器负责。
 PRESETS = {
@@ -195,9 +202,16 @@ def _parse_reply(raw: str) -> dict:
         if block is None:
             raise AIError("SHADER_JSON", "模型的 <think> 标签未闭合")
         text = text[block.end():]
-    fenced = _FENCE.fullmatch(text)
+    blocks = _BLOCKS.fullmatch(text)
+    fenced = _FENCE.fullmatch(text) if blocks is None else None
     try:
-        data = strict_json_loads(fenced[1] if fenced else text)
+        if blocks:
+            data = strict_json_loads(blocks["metadata"])
+            if not isinstance(data, dict) or "glsl_code" in data:
+                raise ValueError("元数据须为 JSON 对象，GLSL 源码只放在第二个代码块")
+            data["glsl_code"] = blocks["code"]
+        else:
+            data = strict_json_loads(fenced[1] if fenced else text)
     except (ValueError, RecursionError) as exc:
         raise AIError("SHADER_JSON", str(exc)[:300]) from exc
     try:
@@ -208,7 +222,13 @@ def _parse_reply(raw: str) -> dict:
 
 def generate_shader(config: AIConfig, intent: str, *, current_code=None, compile_error=None,
                     image_stats=None, image_data_url=None, transport=None) -> dict:
-    """复用兼容客户端的超时、认证与响应大小限制，安检不通过时补发一次修复请求。"""
+    return asyncio.run(_generate_shader(config, intent, current_code=current_code, compile_error=compile_error,
+                                        image_stats=image_stats, image_data_url=image_data_url, transport=transport))
+
+
+async def _generate_shader(config: AIConfig, intent: str, *, current_code, compile_error,
+                           image_stats, image_data_url, transport) -> dict:
+    """输出校验失败时在同一请求时限内尝试修复一次。"""
     if not config.configured:
         raise AIError("AI_AUTH", "在线 Shader 服务未配置")
     client = DeepSeekProvider(config, transport)
@@ -228,7 +248,7 @@ def generate_shader(config: AIConfig, intent: str, *, current_code=None, compile
     validation_problem = ""
     stage = "compile_repair" if compile_error else "generate"
     LOGGER.info("shader id=%s stage=%s model=%s proxy=%s vision=%s timeout_s=%g",
-                request_id, stage, config.model, config.trust_env_proxy, bool(image), config.shader_timeout_seconds)
+                request_id, stage, config.effective_shader_model, config.trust_env_proxy, bool(image), config.shader_timeout_seconds)
     while True:
         user = prompt if not image else [
             {"type": "text", "text": prompt},
@@ -240,7 +260,7 @@ def generate_shader(config: AIConfig, intent: str, *, current_code=None, compile
             raise AIError("SHADER_TIMEOUT", f"Shader 请求总时限 {config.shader_timeout_seconds:g}s 已到")
         raw = ""
         try:
-            raw = client._post(messages, remaining, request_id, bool(image), token_budget=8192, shader=True)
+            raw = await client.post_shader(messages, remaining, request_id, bool(image))
             proposal = _parse_reply(raw)
         except _ImageUnsupported:
             image = None
@@ -256,14 +276,12 @@ def generate_shader(config: AIConfig, intent: str, *, current_code=None, compile
                     detail += f"。上次输出校验失败：{validation_problem}"
                 raise AIError(exc.code, detail) from exc
             validation_problem = exc.message
-            # 校验失败可补发一次，修复请求仍有完整的读取时间。
-            deadline = time.monotonic() + config.shader_timeout_seconds
             if raw:
                 repair.append({"role": "assistant", "content": raw[:12000]})
-            repair.append({"role": "user", "content": f"请修复本地校验错误并返回完整 JSON：{exc}"})
+            repair.append({"role": "user", "content": f"请修复本地校验错误并返回完整的 json 和 glsl 两个代码块：{exc}"})
             continue
         LOGGER.info("shader id=%s stage=%s elapsed_s=%.2f status=ok validation_repairs=%d",
                     request_id, stage, time.monotonic() - started, int(bool(repair)))
-        return {**proposal, "source": "online", "provider": config.provider, "model": config.model,
+        return {**proposal, "source": "online", "provider": config.provider, "model": config.effective_shader_model,
                 "validation_repairs": int(bool(repair)),
                 "image_context": "vision" if image else "stats" if stats else None}

@@ -47,7 +47,14 @@ class AIConfig:
     multimodal: bool = False
     direct_domains: tuple[str, ...] = DIRECT_DOMAINS
     bypass_proxy: bool = False
-    shader_timeout_seconds: float = 90.0
+    shader_timeout_seconds: float = 180.0
+    shader_model: str = ""
+    shader_max_tokens: int = 8192
+    shader_reasoning_effort: str = "low"
+
+    @property
+    def effective_shader_model(self) -> str:
+        return self.shader_model or self.model
 
     @property
     def trust_env_proxy(self) -> bool:
@@ -157,7 +164,10 @@ def load_config(env_file: str | Path | None = None) -> AIConfig:
             if host.strip()
         ),
         bypass_proxy=_truthy(os.environ.get("AI_BYPASS_PROXY")),
-        shader_timeout_seconds=_float_env("AI_SHADER_TIMEOUT_S", 90.0, 1.0, 600.0),
+        shader_timeout_seconds=_float_env("AI_SHADER_TIMEOUT_S", 180.0, 1.0, 600.0),
+        shader_model=os.environ.get("AI_SHADER_MODEL", "").strip(),
+        shader_max_tokens=_int_env("AI_SHADER_MAX_TOKENS", 8192, 1, 65536),
+        shader_reasoning_effort=os.environ.get("AI_SHADER_REASONING_EFFORT", "low").strip(),
     )
 
 
