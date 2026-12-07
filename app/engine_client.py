@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
+from ai.shader_lab import normalize_export
 
 from . import image_io, paths
 from .post_fx import normalize_post_fx
@@ -53,8 +54,13 @@ class EngineClient:
         timeout: float | None = None,
         keep_job_dir: bool = False,
         post_fx: dict | None = None,
+        custom_shader: dict | None = None,
     ) -> RenderOutcome:
         effects = normalize_post_fx(post_fx) if post_fx else {}
+        try:
+            custom = normalize_export(custom_shader)
+        except (ValueError, OverflowError) as exc:
+            raise EngineError("CUSTOM_SHADER_INVALID", str(exc), "request") from exc
         job_dir = paths.new_job_dir()
         job_id = job_id or job_dir.name
         request_path = job_dir / "request.json"
@@ -74,6 +80,12 @@ class EngineClient:
             **effects,
         }
         try:
+            if custom is not None:
+                shader_path = job_dir / "custom_fx.glsl"
+                shader_path.write_text(custom["glsl_code"], encoding="utf-8", newline="\n")
+                request.update(custom_shader_path=str(shader_path.resolve()),
+                               custom_mix=custom["mix"], custom_time=custom["time"])
+                request.update({f"custom_p{i}": value for i, value in enumerate(custom["params"])})
             request_path.write_text(
                 json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8"
             )

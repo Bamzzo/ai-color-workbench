@@ -164,6 +164,7 @@ class RenderPipeline:
         cancel_event: threading.Event | None = None,
         *,
         post_fx: dict | None = None,
+        custom_shader: dict | None = None,
     ) -> ExportResult:
         import time
 
@@ -184,6 +185,7 @@ class RenderPipeline:
             cancel_event=cancel_event,
             timeout=120.0,
             **({"post_fx": post_fx} if post_fx is not None else {}),
+            **({"custom_shader": custom_shader} if custom_shader is not None else {}),
         )
         if outcome.image.size != (snapshot.source.width, snapshot.source.height):
             raise image_io.ImageError(

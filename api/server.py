@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 
 from ai.offline import OfflineProvider
 from ai.provider import AIError, Proposal, build_provider, load_config
+from ai.shader_lab import generate_shader, normalize_export, offline_shader
+from ai.shader_sandbox import MAX_CODE
 from baker.params import list_presets
 from baker.color_transform import bake_lut
 from baker.cube_reader import CubeError, load_cube
@@ -79,6 +81,16 @@ class AiProposeBody(BaseModel):
     post_fx: dict | None = None
 
 
+class AiShaderBody(BaseModel):
+    intent: str = Field(default="", max_length=1200)
+    current_code: str | None = Field(default=None, max_length=MAX_CODE)
+    compile_error: str | None = Field(default=None, max_length=4000)
+    image_stats: dict | None = None
+    image_data_url: str | None = Field(default=None, max_length=30 * 1024)
+    preset_id: str | None = Field(default=None, max_length=32)
+    allow_offline_fallback: bool = True
+
+
 class LutBakeBody(BaseModel):
     params: dict[str, Any]
     size: int = 33
@@ -96,6 +108,7 @@ class ExportImageBody(BaseModel):
     format: str = "PNG"
     post_fx: dict | None = None
     external_lut_id: str | None = None
+    custom_shader: dict | None = None
 
 
 class ExportVideoBody(BaseModel):
@@ -190,6 +203,49 @@ def api_ai_propose(body: AiProposeBody) -> dict[str, Any]:
             return envelope.ok(_proposal_dict(proposal))
         except Exception as offline_exc:
             return envelope.err(4005, str(offline_exc))
+
+
+@app.get("/api/ai/shader/status")
+def api_ai_shader_status() -> dict[str, Any]:
+    try:
+        config = load_config()
+    except AIError as exc:
+        return envelope.err(4111, exc.message)
+    return envelope.ok({"model": config.model if config.configured else None})
+
+
+@app.post("/api/ai/shader")
+def api_ai_shader(body: AiShaderBody) -> dict[str, Any]:
+    if body.preset_id is not None:
+        try:
+            return envelope.ok(offline_shader(body.intent, body.preset_id))
+        except ValueError as exc:
+            return envelope.err(4110, str(exc))
+    intent = body.intent.strip()
+    if not intent:
+        return envelope.err(4110, "请输入 Shader 效果描述")
+    try:
+        config = load_config()
+        if not config.configured:
+            if body.allow_offline_fallback and not body.compile_error:
+                return envelope.ok(offline_shader(intent, reason=f"[离线模式] {config.status}，已匹配模板"))
+            raise AIError("SHADER_OFFLINE", config.status)
+        return envelope.ok(generate_shader(
+            config, intent, current_code=body.current_code, compile_error=body.compile_error,
+            image_stats=body.image_stats, image_data_url=body.image_data_url,
+        ))
+    except AIError as exc:
+        category = {
+            "SHADER_TIMEOUT": "请求超时",
+            "SHADER_JSON": "JSON解析失败",
+            "SHADER_VALIDATION": "静态安检拦截",
+            "SHADER_OFFLINE": "离线模式",
+            "AI_SCHEMA": "模型响应格式错误",
+            "AI_AUTH": "在线服务配置或鉴权错误",
+            "AI_RATE_LIMIT": "服务限流",
+        }.get(exc.code, "网络/TLS错误")
+        return envelope.ok({"source": "error", "error_code": exc.code,
+                            "fallback_reason": f"[{category}] {exc.message}"})
 
 
 @app.post("/api/lut/bake")
@@ -345,6 +401,10 @@ def api_export_image(body: ExportImageBody) -> dict[str, Any]:
         effects = normalize_post_fx(body.post_fx) if body.post_fx is not None else None
     except ValueError as exc:
         return envelope.err(4052, str(exc))
+    try:
+        custom = normalize_export(body.custom_shader)
+    except (ValueError, OverflowError) as exc:
+        return envelope.err(4054, str(exc))
     snapshot, error = _build_snapshot(body.media_id, body.params, body.strength)
     if error:
         return envelope.err(4050, error)
@@ -370,6 +430,7 @@ def api_export_image(body: ExportImageBody) -> dict[str, Any]:
         report(0.1)
         result = get_pipeline().export_image(
             snapshot, target, fmt, **({"post_fx": effects} if effects is not None else {}),
+            **({"custom_shader": custom} if custom is not None else {}),
         )
         report(1.0)
         return {

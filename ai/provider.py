@@ -28,6 +28,9 @@ class Proposal:
     post_fx: dict[str, float] | None = None
 
 
+DIRECT_DOMAINS = ("api.minimaxi.com", "api.minimax.chat", "api.minimax.cn", "api.deepseek.com")
+
+
 @dataclass(frozen=True)
 class AIConfig:
     provider: str = "deepseek"
@@ -42,6 +45,14 @@ class AIConfig:
     temperature: float = 0.3
     offline_only: bool = False
     multimodal: bool = False
+    direct_domains: tuple[str, ...] = DIRECT_DOMAINS
+    bypass_proxy: bool = False
+    shader_timeout_seconds: float = 90.0
+
+    @property
+    def trust_env_proxy(self) -> bool:
+        host = (urlparse(self.base_url).hostname or "").rstrip(".").lower()
+        return not (self.bypass_proxy or host in self.direct_domains)
 
     @property
     def configured(self) -> bool:
@@ -140,6 +151,13 @@ def load_config(env_file: str | Path | None = None) -> AIConfig:
         temperature=_float_env("AI_TEMPERATURE", 0.3, 0.0, 1.5),
         offline_only=_truthy(os.environ.get("AI_OFFLINE_ONLY")),
         multimodal=_truthy(os.environ.get("AI_MULTIMODAL")),
+        direct_domains=tuple(
+            host.strip().lower().rstrip(".")
+            for host in os.environ.get("AI_DIRECT_DOMAINS", ",".join(DIRECT_DOMAINS)).split(",")
+            if host.strip()
+        ),
+        bypass_proxy=_truthy(os.environ.get("AI_BYPASS_PROXY")),
+        shader_timeout_seconds=_float_env("AI_SHADER_TIMEOUT_S", 90.0, 1.0, 600.0),
     )
 
 

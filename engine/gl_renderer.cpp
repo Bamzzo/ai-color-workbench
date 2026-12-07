@@ -194,6 +194,7 @@ bool GlRenderer::init(const std::string& shaderDir, std::string& error, bool ena
     }
 
     initialized_ = true;
+    shaderDir_ = shaderDir;
     return true;
 }
 
@@ -269,12 +270,13 @@ bool GlRenderer::initGlfw(std::string& error) {
 // 【模块功能】读入两份 GLSL，分别编译，再链接成一个可 glUseProgram 的程序。
 // 【渲染管线阶段】顶点着色器 + 片元着色器链接。链完即可删除着色器对象，程序仍保留机器码。
 bool GlRenderer::loadProgram(const std::string& shaderDir, const char* fragment,
-                             unsigned int& program, std::string& error) {
+                             unsigned int& program, std::string& error,
+                             const std::string& customCode) {
     const auto dir = std::filesystem::u8path(shaderDir);
     const std::filesystem::path vertPath = dir / "fullscreen.vert";
     const std::filesystem::path fragPath = dir / fragment;
     const std::string vertSrc = readTextFile(vertPath);
-    const std::string fragSrc = readTextFile(fragPath);
+    std::string fragSrc = readTextFile(fragPath);
     if (vertSrc.empty()) {
         error = "cannot read shader: " + vertPath.string();
         return false;
@@ -283,10 +285,20 @@ bool GlRenderer::loadProgram(const std::string& shaderDir, const char* fragment,
         error = "cannot read shader: " + fragPath.string();
         return false;
     }
+    if (!customCode.empty()) {
+        constexpr char marker[] = "// __CUSTOM_FX_CODE__";
+        const auto offset = fragSrc.find(marker);
+        if (offset == std::string::npos) {
+            error = "custom shader wrapper missing placeholder";
+            return false;
+        }
+        // 独立 source string 号标识用户函数，诊断行号从编辑器第一行开始。
+        fragSrc.replace(offset, sizeof(marker) - 1, "#line 1 1\n" + customCode + "\n#line 11 0");
+    }
 
     GLuint vert = compileShader(GL_VERTEX_SHADER, vertSrc, vertPath.string(), error);
     if (vert == 0) return false;
-    GLuint frag = compileShader(GL_FRAGMENT_SHADER, fragSrc, fragPath.string(), error);
+    GLuint frag = compileShader(GL_FRAGMENT_SHADER, fragSrc, fragment, error);
     if (frag == 0) {
         glDeleteShader(vert);
         return false;
@@ -320,7 +332,7 @@ bool GlRenderer::loadProgram(const std::string& shaderDir, const char* fragment,
 // 【渲染管线阶段】纹理上传 → FBO 绑定 → 绘制 → 回读。程序和 VAO 在多次调用之间复用。
 bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
                         float strength, RgbaImage& output, std::string& error,
-                        const PostFxParams& fx) {
+                        const PostFxParams& fx, const CustomShader& custom) {
     if (!initialized_) {
         error = "renderer not initialized";
         return false;
@@ -355,8 +367,10 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
     }
 
     GlObjects obj;
+    PostTarget standardTarget, customTarget;
     bool ok = true;
     const bool hasPostFx = fx.active();
+    const bool hasCustom = custom.active();
     if (hasPostFx && !composite_) {
         error = "post-processing programs not initialized";
         return false;
@@ -423,10 +437,10 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
         // 这张纹理不上传像素（data=nullptr），只按原图尺寸分配 GPU 内存，作为绘制目标。
         glGenTextures(1, &obj.colorTexture);
         glBindTexture(GL_TEXTURE_2D, obj.colorTexture);
-        const GLint filter = hasPostFx ? GL_LINEAR : GL_NEAREST;
+        const GLint filter = (hasPostFx || hasCustom) ? GL_LINEAR : GL_NEAREST;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
-        if (hasPostFx) {
+        if (hasPostFx || hasCustom) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         }
@@ -488,11 +502,19 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
         ok = ok && checkGl("draw", error);
     }
 
+    const auto width = static_cast<int>(input.width);
+    const auto height = static_cast<int>(input.height);
     if (ok && hasPostFx) {
-        ok = renderPostFx(obj.inputTexture, obj.colorTexture,
-                          static_cast<int>(input.width), static_cast<int>(input.height),
-                          fx, output, error);
-    } else if (ok) {
+        ok = standardTarget.create(width, height, "post composite", error) &&
+             renderPostFx(obj.inputTexture, obj.colorTexture, width, height, fx,
+                          standardTarget.fbo, error);
+    }
+    if (ok && hasCustom) {
+        ok = customTarget.create(width, height, "custom shader output", error) &&
+             renderCustomFx(hasPostFx ? standardTarget.texture : obj.colorTexture,
+                            width, height, custom, customTarget.fbo, error);
+    }
+    if (ok) {
         // ---------- 回读 ----------
         output.width = input.width;
         output.height = input.height;
@@ -504,7 +526,7 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
         glReadPixels(0, 0, static_cast<GLsizei>(input.width),
                      static_cast<GLsizei>(input.height), GL_RGBA,
                      GL_UNSIGNED_BYTE, output.pixels.data());
-        ok = ok && checkGl("glReadPixels", error);
+        ok = checkGl("glReadPixels", error);
     }
 
     // 解绑并删除本次资源。程序和 VAO 留给下一次 render。
@@ -519,9 +541,9 @@ bool GlRenderer::render(const RgbaImage& input, const CubeLut& lut,
 }
 
 bool GlRenderer::renderPostFx(GLuint image, GLuint graded, int width, int height,
-                              const PostFxParams& fx, RgbaImage& output, std::string& error) {
+                              const PostFxParams& fx, GLuint resultFbo, std::string& error) {
     // 临时目标在任何提前返回路径均自动释放。Bloom 先提取亮部，再在半分辨率上做两轮可分离模糊。
-    PostTarget ping, pong, result, black;
+    PostTarget ping, pong, black;
     const int halfWidth = std::max(1, width / 2);
     const int halfHeight = std::max(1, height / 2);
     const float bloom = fx.bloom > 1e-3f ? fx.bloom : 0.0f;
@@ -560,7 +582,7 @@ bool GlRenderer::renderPostFx(GLuint image, GLuint graded, int width, int height
                      GL_UNSIGNED_BYTE, pixel);
         if (!checkGl("bloom placeholder", error)) return false;
     }
-    if (!result.create(width, height, "post composite", error)) return false;
+    glBindFramebuffer(GL_FRAMEBUFFER, resultFbo);
     glViewport(0, 0, width, height);
     glUseProgram(composite_);
     bindTexture(composite_, "uImage", 0, image);
@@ -576,13 +598,34 @@ bool GlRenderer::renderPostFx(GLuint image, GLuint graded, int width, int height
                 static_cast<float>(width) / static_cast<float>(height));
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glFinish();
-    if (!checkGl("post composite", error)) return false;
+    return checkGl("post composite", error);
+}
 
-    output.width = width;
-    output.height = height;
-    output.pixels.resize(static_cast<std::size_t>(width) * height * 4u);
-    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, output.pixels.data());
-    return checkGl("post glReadPixels", error);
+bool GlRenderer::renderCustomFx(GLuint base, int width, int height, const CustomShader& custom,
+                                GLuint resultFbo, std::string& error) {
+    // 动态程序仅在启用路径编译，局部句柄覆盖编译成功与链接失败后的清理。
+    struct Program {
+        GLuint handle = 0;
+        ~Program() { if (handle) glDeleteProgram(handle); }
+    } program;
+    if (!loadProgram(shaderDir_, "custom_fx_wrapper.frag", program.handle, error, custom.code)) {
+        error = "custom shader: " + error;
+        return false;
+    }
+    // 原生纹理的第一行就是图像顶部，直接用完整画幅 UV，与浏览器校正后的纹理一致。
+    glBindFramebuffer(GL_FRAMEBUFFER, resultFbo);
+    glViewport(0, 0, width, height);
+    glUseProgram(program.handle);
+    bindTexture(program.handle, "uTex", 0, base);
+    glUniform2f(glGetUniformLocation(program.handle, "uTexSize"),
+                static_cast<float>(width), static_cast<float>(height));
+    glUniform4fv(glGetUniformLocation(program.handle, "uParams"), 1, custom.params.data());
+    glUniform1f(glGetUniformLocation(program.handle, "uTime"), custom.time);
+    glUniform1f(glGetUniformLocation(program.handle, "uMix"), custom.mix);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glFinish();
+    glUseProgram(0);
+    return checkGl("custom shader", error);
 }
 
 // 【模块功能】按依赖顺序释放 GPU 对象，再拆窗口。析构和 init 失败都会走到这里。

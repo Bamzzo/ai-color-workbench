@@ -77,6 +77,43 @@ export interface AiProposal {
   post_fx?: PostFx;
 }
 
+export interface ShaderParameter {
+  index: 0 | 1 | 2 | 3;
+  label: string;
+  min: number;
+  max: number;
+  default: number;
+  value: number;
+}
+
+export interface ShaderProposal {
+  name: string;
+  description: string;
+  glsl_code: string;
+  params: ShaderParameter[];
+  uses_time: boolean;
+  source: "online" | "offline_preset" | "manual";
+  provider: string;
+  model?: string;
+  image_context?: "vision" | "stats";
+  fallback_reason?: string;
+  validation_repairs?: number;
+}
+
+export type ShaderResult = ShaderProposal | {
+  source: "error";
+  error_code: string;
+  fallback_reason: string;
+};
+
+export interface CustomShaderExport {
+  enabled: true;
+  glsl_code: string;
+  params: [number, number, number, number];
+  mix: number;
+  time: number;
+}
+
 export interface JobStatus {
   job_id: string;
   kind: string;
@@ -149,6 +186,24 @@ export const api = {
       body: JSON.stringify({ params, size }),
     }),
 
+  shaderStatus: () => request<{ model: string | null }>("/api/ai/shader/status"),
+
+  aiShader: (body: {
+    intent: string;
+    current_code?: string;
+    compile_error?: string;
+    preset_id?: string;
+    image_stats?: AiImageContext["imageStats"];
+    image_data_url?: string | null;
+    allow_offline_fallback?: boolean;
+  }, signal?: AbortSignal) =>
+    request<ShaderResult>("/api/ai/shader", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+
   uploadCube: (file: File) => {
     const form = new FormData();
     form.append("file", file);
@@ -181,11 +236,13 @@ export const api = {
     format = "PNG",
     postFx?: PostFx,
     externalLutId?: string,
+    customShader?: CustomShaderExport,
   ) =>
     request<{ job_id: string }>("/api/export/image", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ media_id, params, strength, format, post_fx: postFx, external_lut_id: externalLutId }),
+      body: JSON.stringify({ media_id, params, strength, format, post_fx: postFx, external_lut_id: externalLutId,
+        custom_shader: customShader }),
     }),
 
   exportVideo: (media_id: string, params: ColorParams, strength = 1) =>

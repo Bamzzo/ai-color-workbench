@@ -14,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+from ai.shader_lab import PRESETS, SIGNATURE, offline_shader
 
 from app import image_io, paths
 from app.engine_client import EngineClient, EngineError
@@ -70,6 +71,7 @@ class WorkerTestCase(unittest.TestCase):
         *,
         name: str = "input",
         post_fx: dict | None = None,
+        custom_shader: dict | None = None,
     ):
         input_path = self.dir / f"{name}.rgba"
         image_io.write_rgba_bridge(input_path, Image.fromarray(array, "RGBA"))
@@ -80,6 +82,7 @@ class WorkerTestCase(unittest.TestCase):
             document_id="doc-engine-test",
             revision=7,
             post_fx=post_fx,
+            custom_shader=custom_shader,
         )
 
     def _rgb_diff(self, actual: Image.Image, expected: np.ndarray) -> int:
@@ -126,6 +129,60 @@ class PostFxTests(WorkerTestCase):
                     self.assertGreater(float(got[41, 64, :3].mean()), float(source[41, 64, :3].mean()) + 10)
                 if label == "vignette":
                     self.assertLess(float(got[0, 0, :3].mean()), float(source[0, 0, :3].mean()) - 5)
+
+
+class CustomShaderTests(WorkerTestCase):
+    def test_zero_mix_and_disabled_shader_keep_exact_baseline(self) -> None:
+        source = PostFxTests._sample()
+        lut = self._write_lut("custom-zero.cube", 17, bake_lut(ColorParams(contrast=12), 17))
+        for standard in (None, {"bloom": 0.3, "vignette": 40}):
+            baseline = self._render(source, lut, post_fx=standard).image.tobytes()
+            for custom in (
+                {"mix": 0, "glsl_code": "deliberately invalid"},
+                {"mix": 1e-4},
+                {"enabled": False, "mix": 1, "glsl_code": "deliberately invalid"},
+            ):
+                with self.subTest(standard=standard, custom=custom):
+                    self.assertEqual(self._render(source, lut, post_fx=standard,
+                                                  custom_shader=custom).image.tobytes(), baseline)
+
+    def test_all_templates_render_and_keep_source_alpha(self) -> None:
+        source = PostFxTests._sample()
+        source[..., 3] = 127
+        # 桑原滤波会保留纯色块边缘，加入孤立像素才有可观察的降噪差异。
+        source[65:75, 73:83:2, :3] = (180, 120, 55)
+        lut = self._write_lut("custom-presets.cube", 17, bake_lut(ColorParams.identity(), 17))
+        for preset in PRESETS:
+            with self.subTest(preset=preset):
+                shader = offline_shader("", preset)
+                result = self._render(source, lut, custom_shader={
+                    "glsl_code": shader["glsl_code"], "mix": 1, "time": 0.25,
+                    "params": [param["value"] for param in shader["params"]],
+                })
+                self.assertFalse(result.stderr)
+                np.testing.assert_array_equal(np.asarray(result.image)[..., 3], source[..., 3])
+                self.assertGreater(self._rgb_diff(result.image, source), 2)
+
+    def test_custom_reads_standard_composite_and_preserves_source_alpha(self) -> None:
+        source = PostFxTests._sample()
+        lut = self._write_lut("custom-composite.cube", 17, bake_lut(ColorParams.identity(), 17))
+        effects = {"bloom": 0.65, "vignette": 35, "cel_edge": 45}
+        baseline = np.asarray(self._render(source, lut, post_fx=effects).image)
+        inverted = np.asarray(self._render(source, lut, post_fx=effects, custom_shader={
+            "glsl_code": SIGNATURE + " { return 1.0 - texture(uTex, uv).rgb; }", "mix": 1,
+        }).image)
+        np.testing.assert_array_equal(inverted[..., 3], source[..., 3])
+        self.assertLessEqual(np.abs(inverted[..., :3].astype(int) + baseline[..., :3] - 255).max(), 1)
+
+    def test_glsl_compile_error_is_returned_as_worker_response(self) -> None:
+        lut = self._write_lut("custom-error.cube", 17, bake_lut(ColorParams.identity(), 17))
+        with self.assertRaises(EngineError) as caught:
+            self._render(PostFxTests._sample(), lut, custom_shader={
+                "glsl_code": SIGNATURE + " { return vec3(0.6) }", "mix": 1,
+            })
+        self.assertEqual(caught.exception.code, "CUSTOM_SHADER_FAILED")
+        self.assertEqual(caught.exception.stage, "custom_shader")
+        self.assertIn("compile failed", caught.exception.message)
 
 
 class SamplingTests(WorkerTestCase):

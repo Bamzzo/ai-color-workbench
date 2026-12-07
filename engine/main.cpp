@@ -52,6 +52,8 @@ struct Request {
     fs::path output_rgba;
     double strength = 1.0;
     PostFxParams post_fx;
+    fs::path custom_shader_path;
+    CustomShader custom_shader;
 };
 
 // 写回响应 JSON 用的结果。ok 为假时 code/message/stage 描述失败发生在哪一步。
@@ -207,6 +209,29 @@ bool parseRequest(const jsonlite::Object& obj, Request& out,
                 return false;
             }
             field.target = static_cast<float>(std::clamp(value->number, 0.0, field.maximum));
+        }
+    }
+    if (const auto* mix = obj.find("custom_mix")) {
+        if (mix->type != jsonlite::Value::Type::Number || !std::isfinite(mix->number)) {
+            error = "custom_mix must be a finite number";
+            return false;
+        }
+        out.custom_shader.mix = static_cast<float>(std::clamp(mix->number, 0.0, 1.0));
+        if (out.custom_shader.mix > 1e-4f) {
+            if (!requireString(obj, "custom_shader_path", pathText, error, 4096)) return false;
+            out.custom_shader_path = fromUtf8(pathText);
+            for (int i = 0; i < 5; ++i) {
+                const auto key = i == 4 ? std::string("custom_time") : "custom_p" + std::to_string(i);
+                if (const auto* value = obj.find(key)) {
+                    if (value->type != jsonlite::Value::Type::Number || !std::isfinite(value->number)) {
+                        error = key + " must be a finite number";
+                        return false;
+                    }
+                    float& field = i == 4 ? out.custom_shader.time : out.custom_shader.params[i];
+                    field = static_cast<float>(std::clamp(value->number, i == 4 ? 0.0 : -10000.0,
+                                                        i == 4 ? 86400.0 : 10000.0));
+                }
+            }
         }
     }
     for (const fs::path* p : {&out.input_rgba, &out.lut_path, &out.output_rgba}) {
@@ -505,6 +530,27 @@ int wmain(int argc, wchar_t** argv) {
             result.message = "all files must be inside the job directory";
             result.stage = "request";
         }
+        if (result.ok && !request.custom_shader_path.empty()) {
+            // 对文件本身做规范化，阻止同目录的符号链接指向任务目录以外。
+            std::error_code ec;
+            const auto actual = fs::canonical(request.custom_shader_path, ec);
+            if (ec || !request.custom_shader_path.is_absolute() ||
+                actual.filename() != L"custom_fx.glsl" || !sameDirectory(actual.parent_path(), jobDir) ||
+                !fs::is_regular_file(actual, ec)) {
+                result.ok = false;
+                result.code = "CUSTOM_SHADER_INVALID";
+                result.message = "自定义 Shader 必须位于本次任务目录";
+                result.stage = "request";
+            } else {
+                request.custom_shader.code = readTextLimited(actual, 8192 * 4, parseError);
+                if (request.custom_shader.code.empty() || request.custom_shader.code.find('\0') != std::string::npos) {
+                    result.ok = false;
+                    result.code = "CUSTOM_SHADER_INVALID";
+                    result.message = "自定义 Shader 文件为空、过大或无法读取";
+                    result.stage = "request";
+                }
+            }
+        }
     }
 
     trace("request parsed");
@@ -555,16 +601,17 @@ int wmain(int argc, wchar_t** argv) {
                     // 闭环的 GPU 一步：原图与 LUT 已在 CPU 内存，由此进入离屏管线。
                     const bool rendered = renderer.render(
                         input, lut, static_cast<float>(request.strength), output,
-                        renderError, request.post_fx);
+                        renderError, request.post_fx, request.custom_shader);
                     const auto stopped = std::chrono::steady_clock::now();
                     result.render_readback_ms =
                         std::chrono::duration<double, std::milli>(stopped - started)
                             .count();
                     if (!rendered) {
                         result.ok = false;
-                        result.code = "GPU_RENDER_FAILED";
+                        const bool shaderError = renderError.find("custom shader") == 0;
+                        result.code = shaderError ? "CUSTOM_SHADER_FAILED" : "GPU_RENDER_FAILED";
                         result.message = renderError;
-                        result.stage = "gpu";
+                        result.stage = shaderError ? "custom_shader" : "gpu";
                     } else {
                         std::string writeError;
                         if (!writeRgbaFileAtomic(toUtf8(request.output_rgba),

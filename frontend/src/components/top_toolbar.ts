@@ -117,7 +117,7 @@ export function buildTopToolbar(): TopToolbarController {
   }
   const exportNote = document.createElement("div");
   exportNote.className = "export-menu-note";
-  exportNote.textContent = "静图包含当前 LUT、晕光和 TA 特效。视频与 .cube 使用 16 维参数生成 LUT，不含外部 LUT 或空间特效。";
+  exportNote.textContent = "静图包含当前 LUT、标准后处理与已启用的自定义 GLSL。视频与 .cube 使用 16 维参数生成 LUT。";
   exportMenu.appendChild(exportNote);
   exportBtn.addEventListener("click", () => {
     if (exportBtn.disabled) return;

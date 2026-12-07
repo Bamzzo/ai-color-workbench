@@ -219,6 +219,30 @@ body {
   color: var(--amber);
 }
 
+.pipeline-badges {
+  display: flex;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pipeline-badge {
+  max-width: 22ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border: 1px solid #4b4436;
+  border-radius: 4px;
+  background: #28241d;
+  color: var(--amber);
+  font: inherit;
+  cursor: pointer;
+}
+
+.pipeline-badge:hover {
+  border-color: var(--amber);
+}
+
 /* ============ 中央光学观片台 ============ */
 .viewport-stage {
   flex: 1;
@@ -1603,6 +1627,132 @@ body {
 .ta-row output {
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.shader-lab {
+  margin-top: 10px;
+}
+
+.shader-lab-body {
+  display: grid;
+  justify-items: start;
+  gap: 9px;
+  padding: 4px 10px 12px;
+}
+
+.shader-lab textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+  color: var(--text-primary);
+  background: #17171a;
+  border: 1px solid #303035;
+  border-radius: 6px;
+  resize: vertical;
+}
+
+.shader-lab textarea:focus-visible {
+  outline: 1px solid #f59e0b;
+}
+
+.shader-presets,
+.shader-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.shader-lab .btn {
+  min-height: 26px;
+  padding: 4px 7px;
+  font-size: var(--fs-xs);
+}
+
+.shader-lab [hidden] {
+  display: none;
+}
+
+.shader-status,
+.shader-description,
+.shader-actions {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.shader-status[data-kind="ok"] {
+  color: #f59e0b;
+}
+
+.shader-status[data-kind="error"],
+.shader-log {
+  color: #fda4a4;
+}
+
+.shader-handoff,
+.shader-diagnostic {
+  padding: 7px 8px;
+  border: 1px solid #705230;
+  border-radius: 6px;
+  background: #302418;
+  color: #f8c988;
+  font-size: var(--fs-xs);
+}
+
+.shader-handoff:not([hidden]) {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.shader-diagnostic {
+  overflow-wrap: anywhere;
+}
+
+.shader-diagnostic p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.shader-progress {
+  width: 100%;
+  height: 5px;
+  accent-color: #f59e0b;
+}
+
+.shader-controls,
+.shader-editor {
+  width: 100%;
+  min-width: 0;
+}
+
+.shader-actions {
+  margin: 6px 0;
+}
+
+.shader-actions input {
+  accent-color: #f59e0b;
+}
+
+.shader-range {
+  grid-template-columns: minmax(4.5em, 1fr) minmax(0, 1.4fr) 6ch;
+  padding-inline: 0;
+}
+
+.shader-editor textarea,
+.shader-log {
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+}
+
+.shader-log {
+  max-height: 10em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .atlas-canvas {

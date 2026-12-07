@@ -15,8 +15,18 @@
 import { sampleImageContext, type AiImageContext } from "./image_context";
 import bloomExtract from "../../../shaders/bloom_extract.frag?raw";
 import bloomBlur from "../../../shaders/bloom_blur.frag?raw";
+// 原生导出与 WebGL2 共用合成公式，视口和 A/B 分屏由 WEB_PREVIEW 分支处理。
 import postComposite from "../../../shaders/post_composite.frag?raw";
+import customWrapper from "../../../shaders/custom_fx_wrapper.frag?raw";
 import { DEFAULT_TA, type TaEffects } from "./state_store";
+import { validateShader } from "./shader_sandbox";
+
+export type ShaderCompileResult = { ok: true }
+  | { ok: false; phase: "sandbox" | "compile" | "link"; errorLog: string };
+
+class ShaderBuildError extends Error {
+  constructor(readonly phase: "compile" | "link", log: string) { super(log); }
+}
 
 // 【着色器】全幅采样用的顶点程序。Pass 1（调色）、Pass 2（抽高光 / 模糊）和直方图都用它。
 // aPos 是单位正方形 [0,1]² 上的六个顶点（两个三角形）。
@@ -129,6 +139,29 @@ const FS_BLUR = webFragment(bloomBlur);
 const compositeShader = (withTa: boolean) => webFragment(
   postComposite, withTa ? "#define WEB_PREVIEW\n#define POST_FX\n" : "#define WEB_PREVIEW\n",
 );
+
+const FS_CUSTOM_PRESENT = "#version 300 es\n" + String.raw
+`
+precision highp float;
+in vec2 vUv;
+in vec2 vScreenUv;
+out vec4 fragColor;
+uniform sampler2D uImage;
+uniform sampler2D uResult;
+uniform float uSplitRatio;
+uniform int uCompareMode;
+void main() {
+  if (any(lessThan(vUv, vec2(0.0))) || any(greaterThan(vUv, vec2(1.0)))) {
+    fragColor = vec4(0.0);
+  } else if (uCompareMode == 2 || (uCompareMode == 1 && vScreenUv.x < uSplitRatio)) {
+    fragColor = texture(uImage, vUv);
+  } else {
+    fragColor = texture(uResult, vec2(vUv.x, 1.0 - vUv.y));
+  }
+}
+`;
+
+const CUSTOM_THRESHOLD = 1e-4;
 
 export type CompareModeGl = 0 | 1 | 2 | 3;  // 0 效果，1 左右分屏，2 原图，3 LUT 距离
 
@@ -245,6 +278,19 @@ export class GlViewport {
   private histLastAt = 0;
   private renderPaused = false;
   private destroyed = false;
+  private customProgram: WebGLProgram | null = null;
+  private customPresenter: WebGLProgram | null = null;
+  private customLoc: Record<string, WebGLUniformLocation | null> = {};
+  private customPresentLoc: Record<string, WebGLUniformLocation | null> = {};
+  private preCustom: FboPair | null = null;
+  private customOut: FboPair | null = null;
+  private customEnabled = false;
+  private customMix = 1;
+  private customParams: [number, number, number, number] = [0, 0, 0, 0];
+  private customAnimated = false;
+  private customFrozen = false;
+  private customTime = 0;
+  private customTick: number | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -296,13 +342,13 @@ export class GlViewport {
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
       const message = gl.getShaderInfoLog(shader) || "shader compile failed";
       gl.deleteShader(shader);
-      throw new Error(message);
+      throw new ShaderBuildError("compile", message);
     }
     return shader;
   }
 
   // 【模块功能】编译并链接一对顶点 / 片元着色器。失败时抛出驱动日志。
-  private createProgram(vs: string, fs: string): WebGLProgram {
+  private createProgram(vs: string, fs: string, fixedPosition = false): WebGLProgram {
     const gl = this.gl;
     const program = gl.createProgram()!;
     let vertex: WebGLShader | null = null;
@@ -313,9 +359,10 @@ export class GlViewport {
       fragment = this.createShader(gl.FRAGMENT_SHADER, fs);
       gl.attachShader(program, vertex);
       gl.attachShader(program, fragment);
+      if (fixedPosition) gl.bindAttribLocation(program, 0, "aPos");
       gl.linkProgram(program);
       if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-        throw new Error(gl.getProgramInfoLog(program) || "link failed");
+        throw new ShaderBuildError("link", gl.getProgramInfoLog(program) || "link failed");
       }
       gl.detachShader(program, vertex);
       gl.detachShader(program, fragment);
@@ -673,6 +720,81 @@ export class GlViewport {
     this.histDirty = true;
   }
 
+  setCustomShader(code: string | null): ShaderCompileResult {
+    const gl = this.gl;
+    if (code === null) {
+      if (this.customProgram !== null || this.customPresenter !== null) gl.useProgram(null);
+      gl.deleteProgram(this.customProgram);
+      gl.deleteProgram(this.customPresenter);
+      this.customProgram = this.customPresenter = null;
+      this.customEnabled = false;
+      this.releaseCustomTargets();
+      this.histDirty = true;
+      return { ok: true };
+    }
+    try {
+      validateShader(code);
+    } catch (error) {
+      return { ok: false, phase: "sandbox", errorLog: (error as Error).message };
+    }
+
+    let candidate: WebGLProgram | null = null;
+    try {
+      const source = customWrapper.replace("// __CUSTOM_FX_CODE__", () => "#line 1 1\n" + code + "\n#line 11 0");
+      candidate = this.createProgram(VS_FULL, webFragment(source), true);
+      if (!this.customPresenter) {
+        this.customPresenter = this.createProgram(VS_VIEW, FS_CUSTOM_PRESENT, true);
+        // 动态链接的程序使用固定位置属性，不依赖驱动的自动位置分配。
+        gl.bindVertexArray(this.vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        gl.bindVertexArray(null);
+        this.bindProgramLocs(this.customPresenter,
+          ["uPan", "uZoom", "uAspect", "uImage", "uResult", "uSplitRatio", "uCompareMode"], this.customPresentLoc);
+      }
+      this.bindProgramLocs(candidate, ["uTex", "uTexSize", "uTime", "uParams", "uMix"], this.customLoc);
+    } catch (error) {
+      gl.deleteProgram(candidate);
+      return { ok: false, phase: error instanceof ShaderBuildError ? error.phase : "compile",
+        errorLog: (error as Error).message };
+    }
+    gl.deleteProgram(this.customProgram);
+    this.customProgram = candidate;
+    this.releaseCustomTargets();
+    this.customTime = 0;
+    this.customTick = null;
+    this.histDirty = true;
+    return { ok: true };
+  }
+
+  setCustomUniforms(enabled: boolean, mix: number, params: [number, number, number, number],
+    animated: boolean, frozen: boolean): void {
+    this.customEnabled = enabled;
+    this.customMix = mix;
+    this.customParams = params;
+    this.customAnimated = animated;
+    this.customFrozen = frozen;
+    if (!this.customActive) this.releaseCustomTargets();
+    if (!this.customActive || frozen || !animated) this.customTick = null;
+    this.histDirty = true;
+  }
+
+  get renderedCustomTime(): number { return this.customTime; }
+
+  private get customActive(): boolean {
+    return this.customEnabled && this.customMix > CUSTOM_THRESHOLD && this.customProgram !== null;
+  }
+
+  private releaseCustomTargets(): void {
+    for (const target of [this.preCustom, this.customOut]) {
+      if (!target) continue;
+      this.gl.deleteFramebuffer(target.fbo);
+      this.gl.deleteTexture(target.tex);
+    }
+    this.preCustom = this.customOut = null;
+  }
+
   /** 切到 3D 色彩立方体时暂停主视口绘制以节省 GPU */
   setRenderPaused(paused: boolean): void {
     this.renderPaused = paused;
@@ -779,6 +901,7 @@ export class GlViewport {
     }
     this.graded = this.ping = this.pong = null;
     this.fboW = this.fboH = 0;
+    this.releaseCustomTargets();
   }
 
   // 【模块功能】把当前图像或视频帧上传到 2D 纹理。
@@ -1052,6 +1175,68 @@ export class GlViewport {
     }
   }
 
+  private renderCustomFrame(now: number): void {
+    const bloom = this.renderOffscreenBloomTex();
+    if (!bloom || !this.customProgram) return;
+    const { w, h } = this.graded!;
+    if (!this.preCustom || !this.customOut) {
+      try {
+        this.preCustom = this.createColorFbo(w, h);
+        this.customOut = this.createColorFbo(w, h);
+      } catch (error) {
+        this.releaseCustomTargets();
+        throw error;
+      }
+    }
+    const gl = this.gl;
+    // 先合成标准特效，再翻转行顺序。自定义代码在两端都按左上原点取样。
+    this.passComposite(this.customOut.fbo, w, h, bloom, true);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.customOut.fbo);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.preCustom.fbo);
+    gl.blitFramebuffer(0, 0, w, h, 0, h, w, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.customOut.fbo);
+    gl.viewport(0, 0, w, h);
+    if (this.customAnimated && !this.customFrozen) {
+      if (this.customTick !== null) this.customTime = (this.customTime + (now - this.customTick) / 1000) % 86400;
+      this.customTick = now;
+      this.histDirty = true;
+    }
+    const loc = this.customLoc;
+    gl.useProgram(this.customProgram);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.preCustom.tex);
+    gl.uniform1i(loc.uTex, 0);
+    gl.uniform2f(loc.uTexSize, w, h);
+    gl.uniform1f(loc.uTime, this.customTime);
+    gl.uniform1f(loc.uMix, this.customMix);
+    gl.uniform4f(loc.uParams, ...this.customParams);
+    this.drawQuad();
+  }
+
+  private presentCustom(target: WebGLFramebuffer | null, w: number, h: number): void {
+    const gl = this.gl;
+    const loc = this.customPresentLoc;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.viewport(0, 0, w, h);
+    if (target) {
+      gl.useProgram(this.customPresenter);
+      gl.uniform2f(loc.uAspect, 1, 1);
+      gl.uniform2f(loc.uPan, 0, 0);
+      gl.uniform1f(loc.uZoom, 1);
+    } else {
+      this.setQuadUniforms(this.customPresenter!, loc, w, h);
+    }
+    gl.uniform1i(loc.uCompareMode, target ? 0 : this.compareMode);
+    gl.uniform1f(loc.uSplitRatio, this.splitRatio);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+    gl.uniform1i(loc.uImage, 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.customOut!.tex);
+    gl.uniform1i(loc.uResult, 1);
+    this.drawQuad();
+  }
+
   drawFrame(): void {
     if (this.renderPaused) return;
     this.resize();
@@ -1066,7 +1251,9 @@ export class GlViewport {
     if (!this.frameReady) return;
 
     this.frames += 1;
+    if (this.customActive) this.renderCustomFrame(performance.now());
     if (this.compareMode === 3) this.passHeatmap();
+    else if (this.customActive && this.customOut) this.presentCustom(null, canvas.width, canvas.height);
     else this.renderPipeline(null, canvas.width, canvas.height);
     this.maybeSampleHistogram();
   }
@@ -1090,9 +1277,13 @@ export class GlViewport {
   // 【模块功能】把当前效果画进 64×64 直方图 FBO，再 readPixels 回 CPU 做 256 档统计。
   private sampleHistogram(): HistogramBins | null {
     const gl = this.gl;
-    const bloomTex = this.renderOffscreenBloomTex();
-    if (!bloomTex) return null;
-    this.passComposite(this.histFbo, HIST_SIZE, HIST_SIZE, bloomTex, true);
+    if (this.customActive && this.customOut) {
+      this.presentCustom(this.histFbo, HIST_SIZE, HIST_SIZE);
+    } else {
+      const bloomTex = this.renderOffscreenBloomTex();
+      if (!bloomTex) return null;
+      this.passComposite(this.histFbo, HIST_SIZE, HIST_SIZE, bloomTex, true);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.histFbo);
     // 从直方图 FBO 左下角读 64×64 个 RGBA8 像素到 histPixels。这是同步回读，会等 GPU 画完。
     gl.readPixels(
@@ -1196,6 +1387,7 @@ export class GlViewport {
     if (this.destroyed) return;
     this.destroyed = true;
     this.stopLoop();
+    this.setCustomShader(null);
     this.disposeFbos();
     const gl = this.gl;
     gl.useProgram(null);

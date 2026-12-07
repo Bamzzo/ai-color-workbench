@@ -1,6 +1,6 @@
 # AI Color Workbench · 全栈技术架构与计算机图形学原理
 
-本文整理智能暗房调色工作台的技术事实，可作为结课论文、答辩和课程配套说明文档的引用底稿。源码复核日期为 2026-12-06。五维基准仍引用 2026-11-18 的独立归档；本轮测试、渲染核对与界面截图另列具体条件，不与该归档混为同一次实验。[项目仓库](https://github.com/Bamzzo/ai-color-workbench) · [原始测评数据](../runtime/benchmark_results/benchmark_raw.json) · [阶段七验收记录](STAGE7_ACCEPTANCE_REPORT.md)
+本文整理智能暗房调色工作台的技术事实，供结课论文、答辩和课程配套说明查证。v2.0 汇报基线核对日期为 2026-12-07，五维基准引用 2026-11-18 的独立归档。本轮单测、双端渲染对照和界面截图各有独立的测量条件。[项目仓库](https://github.com/Bamzzo/ai-color-workbench) · [原始测评数据](../runtime/benchmark_results/benchmark_raw.json) · [阶段七验收记录](STAGE7_ACCEPTANCE_REPORT.md)
 
 ## 一、选题背景与核心设计
 
@@ -24,6 +24,9 @@
 ColorParams ── POST /api/lut/bake ── Python 烘焙 ── Base64 Float32 ── WebGL2
 外部 .cube ── POST /api/lut/upload_cube ── Python 解析 ────────┘
 
+Shader 意图、可选图像上下文与当前源码 ── POST /api/ai/shader ── MiniMax-M4 或离线模板
+    └── Python 静态安检 → WebGL2 静态安检与编译 → 应用效果或携带编译错误请求修复
+
 Web 导出 ── FastAPI 导出任务 ─┬─ 图像：RenderPipeline → C++ worker → PNG/JPEG
                               ├─ 视频：烘焙并校验 .cube → FFmpeg → MP4
                               └─ LUT：烘焙并校验 .cube → 下载
@@ -40,6 +43,7 @@ Tkinter ── RenderPipeline / 桌面任务队列 ── 原生预览、媒体�
 | --- | --- |
 | `GET /api/presets` | 返回内置风格预设及参数。 |
 | `POST /api/params/validate`、`POST /api/ai/propose` | 参数校验与自然语言提案。 |
+| `GET /api/ai/shader/status`、`POST /api/ai/shader` | 查询当前在线模型名，生成、修复或载入 Shader 模板。 |
 | `POST /api/lut/bake`、`POST /api/lut/upload_cube` | 烘焙参数 LUT，或解析上传的 3D `.cube`。 |
 | `POST /api/media/upload`、`GET /api/media/{media_id}/content` | 上传登记素材、读取媒体内容。 |
 | `POST /api/histogram` | 服务器端计算源图直方图。正常 Web 视口另用 WebGL2 统计当前效果。 |
@@ -51,13 +55,14 @@ Tkinter ── RenderPipeline / 桌面任务队列 ── 原生预览、媒体�
 ### 2.2 实现权衡与语义契约
 
 - **共用 LUT 数学。** Python 负责复杂色彩公式，GPU 着色器对每个片元做常数次数的采样和混合。LUT 烘焙随 $N^3$ 扩大，视口计算随输出像素和渲染遍数增加。WebGL2、C++、FFmpeg 共享 LUT 思路，但纹理精度、图像解码、过滤、量化和输出格式存在差异。[烘焙](../baker/color_transform.py) · [浏览器视口](../frontend/src/core/gl_viewport.ts) · [原生片元着色器](../shaders/grade.frag) · [视频管线](../app/video_io.py)
-- **导入与导出的定义域。** Python `.cube` 读取器支持 2–65 的 3D 网格、可选标题和 `DOMAIN_MIN/MAX`，默认定义域为 $[0,1]^3$，逐通道检查最大值大于最小值并核对 $N^3$ 行。外部 LUT 在浏览器查表时使用原定义域。桌面端导出外部效果时，会将它与强度一起重采样到标准单位定义域。Web 导出端点使用参数模式，当前不携带 Web 上传的外部 LUT。[读取器](../baker/cube_reader.py) · [写入器](../baker/cube_writer.py) · [导出重采样](../app/pipeline.py) · [API 导出](../api/server.py)
-- **在线 AI 校验。** 配置键为 `AI_API_KEY`，`DEEPSEEK_API_KEY` 是兼容名，示例配置使用 `deepseek-flash`。客户端请求 `response_format={"type":"json_object"}`，提示词要求完整参数文档，接着由本地按 Draft 2020-12 校验版本、字段、类型与范围。严格 JSON 路径拒绝重复键、布尔值充当数值及非有限值，校验后的参数统一归一化。客户端会在预算内处理可重试错误并允许一次格式修复；无密钥或启用 `AI_OFFLINE_ONLY` 时直接用离线 provider。Web 请求允许在捕获 `AIError` 后退回离线解析，在线失败后的等待时间取决于此前的尝试。[示例配置](../.env.example) · [provider 工厂](../ai/provider.py) · [在线客户端](../ai/deepseek.py) · [参数 Schema](../schemas/color_params.v2.schema.json) · [API 回退](../api/server.py)
+- **导入与导出的定义域。** Python `.cube` 读取器支持 2–65 的 3D 网格、可选标题和 `DOMAIN_MIN/MAX`，默认定义域为 $[0,1]^3$，逐通道检查最大值大于最小值并核对 $N^3$ 行。外部 LUT 在浏览器查表时使用原定义域。桌面端导出外部效果时，会将它与强度一起重采样到标准单位定义域。Web 静图导出可通过 `external_lut_id` 使用已上传的外部 LUT，Web 视频和独立 LUT 导出采用参数模式。[读取器](../baker/cube_reader.py) · [写入器](../baker/cube_writer.py) · [导出重采样](../app/pipeline.py) · [API 导出](../api/server.py)
+- **在线 AI 校验。** 配置键为 `AI_API_KEY`，`DEEPSEEK_API_KEY` 是兼容名，示例配置使用 `deepseek-flash`。适用的兼容接口请求 `response_format={"type":"json_object"}`。MiniMax 走独立请求字段，由本地验证结构。提示词要求完整参数文档，接着由本地按 Draft 2020-12 校验版本、字段、类型与范围。严格 JSON 路径拒绝重复键、布尔值充当数值及非有限值，校验后的参数统一归一化。客户端会在预算内处理可重试错误并允许一次格式修复；无密钥或启用 `AI_OFFLINE_ONLY` 时直接用离线 provider。Web 请求允许在捕获 `AIError` 后退回离线解析，在线失败后的等待时间取决于此前的尝试。[示例配置](../.env.example) · [provider 工厂](../ai/provider.py) · [在线客户端](../ai/deepseek.py) · [参数 Schema](../schemas/color_params.v2.schema.json) · [API 回退](../api/server.py)
 - **多模态 AI 输入。** `POST /api/ai/propose` 除 `intent`、`current_params` 外，可接收原图 `image_stats`、最长边 256 px 的 JPEG `image_data_url`、当前五项 `post_fx` 和离线回退开关。前端从原图或当前视频帧生成统计与缩略图。MiniMax-M4 等 OpenAI 兼容视觉模型可同时处理文字和图像；若服务不接受图像，则本轮请求退回仅文本加原图统计，后端错误时可由 API 选择离线规则。实际采用哪个 provider、是否联网和回退结果应以运行配置及响应字段为准。[上下文生成](../frontend/src/core/image_context.ts) · [请求体与 API 回退](../api/server.py) · [图像请求与重试](../ai/deepseek.py) · [MiniMax 示例配置](../.env.example)
 - **空间后处理契约。** `post_fx` 与 16 维 `ColorParams v2` 并列，不扩展其 Schema。键为 `bloom`（[0,1]）及 `cel_bands`、`cel_edge`、`aberration`、`vignette`（各 [0,100]）。离线和在线意图处理器只修改明确提出的效果，并钳制值；整体三渲二或赛博朋克意图可触发对应的配套效果，单独调色阶、保留或关闭语句维持其单项语义。[范围与归一化](../app/post_fx.py) · [意图匹配](../ai/post_fx_intent.py) · [在线处理](../ai/deepseek.py) · [回归测试](../tests/test_ai.py)
+- **AI 请求直连。** `AI_DIRECT_DOMAINS` 默认按精确主机名匹配 `api.minimaxi.com`、`api.minimax.chat`、`api.minimax.cn`、`api.deepseek.com`。目标命中名单或启用 `AI_BYPASS_PROXY` 时，httpx 显式使用 `trust_env=False`。Shader 的独立读时限由 `AI_SHADER_TIMEOUT_S` 控制，默认 90 秒。服务日志记录请求代号、阶段、耗时和失败分类。[配置与主机匹配](../ai/provider.py) · [HTTP 客户端](../ai/deepseek.py) · [Shader 生成日志](../ai/shader_lab.py)
 - **离线 AI 规则。** `OfflineProvider` 先尝试识别显式数字，至少命中两个数值字段时合并到当前参数并钳制。其余路径结合风格模板、修饰词和参数词。在方向判断中检查参数名两侧各 6 个字符的窗口。程度词使用小步长（曝光 0.25 EV，其余常规规则 15），普通方向使用标准步长（0.40 EV、25），极值词可吸附到参数端点。未识别到有效指令时保留当前参数。0.47 ms 是 24 条指令中的离线 provider 平均用时。[离线解析](../ai/offline.py) · [实测报告](../runtime/benchmark_results/benchmark_report.md)
 
-## 三、五项计算机图形学技术
+## 三、计算机图形学技术
 
 ### 3.1 混合色彩空间与 3D LUT 烘焙
 
@@ -153,7 +158,7 @@ void main() {
 
 原生 worker 是一次调用启动一次的 C++17 Windows 程序。`EngineClient.render` 生成 `request.json`，以 `--request <path> --response <path> --shaders <path>` 启动 worker。协议版本为 `"1.0"`，渲染请求含 `job_id`、`document_id`、`revision`、`operation`、`input_rgba`、`lut_path`、`strength`、`output_rgba`。像素文件采用 `ACRGBA01` 协议，24 B 头部依次为 8 B 魔数及四个小端 `uint32`：宽、高、行跨度（宽 × 4）、格式（1，直通 RGBA8），之后是紧密排列的像素。worker 检查长度和像素布局，校验输出和响应的父目录与请求任务目录一致。跨进程传输使用 JSON、`.rgba` 和 `.cube` 文件。[Python 客户端](../app/engine_client.py) · [原生入口](../engine/main.cpp) · [RGBA 读写](../engine/rgba_bridge.cpp)
 
-`GlRenderer` 通过 GLFW 创建 **64×64 隐藏单缓冲窗口**承载上下文，请求 OpenGL 3.3，未指定 `GLFW_OPENGL_CORE_PROFILE` hint。实机测试由 Mesa / D3D12 提供 OpenGL 4.1 Core，worker 检查实际版本至少 3.3。初始化 GLAD；单遍路径编译 grade 着色器，启用后处理时另编译 Bloom 提取、模糊和合成着色器，所有程序均配对 `fullscreen.vert`。按输入尺寸创建 `GL_RGBA8` 颜色附件，检查 FBO 完整性及 OpenGL 错误；后处理各临时目标也进行相同检查。所有 FBO、纹理与程序在对应作用域或 shutdown 中释放。[初始化、绘制与资源释放](../engine/gl_renderer.cpp) · [worker 退出路径](../engine/main.cpp) · [五份 GLSL 源码](../shaders/)
+`GlRenderer` 通过 GLFW 创建 **64×64 隐藏单缓冲窗口**承载上下文，请求 OpenGL 3.3，未指定 `GLFW_OPENGL_CORE_PROFILE` hint。实机测试由 Mesa / D3D12 提供 OpenGL 4.1 Core，worker 检查实际版本至少 3.3。初始化 GLAD；单遍路径编译 grade 着色器，启用后处理时另编译 Bloom 提取、模糊和合成着色器，所有程序均配对 `fullscreen.vert`。按输入尺寸创建 `GL_RGBA8` 颜色附件，检查 FBO 完整性及 OpenGL 错误；后处理各临时目标也进行相同检查。所有 FBO、纹理与程序在对应作用域或 shutdown 中释放。[初始化、绘制与资源释放](../engine/gl_renderer.cpp) · [worker 退出路径](../engine/main.cpp) · [原生 GLSL 源码](../shaders/)
 
 原生顶点着色器用一个超出视口的三角形覆盖 $[-1,1]^2$，裁剪空间 $w=1$，片元在三角形内插值得到 UV。该路径使用空 VAO 和 `gl_VertexID`，无需顶点属性缓冲。浏览器的 `VS_FULL`、`VS_VIEW` 则用 VBO 提供 `aPos`，实际绘制 6 个顶点、两个三角形。下列原生核心代码省去了注释。[原生顶点着色器](../shaders/fullscreen.vert) · [浏览器几何](../frontend/src/core/gl_viewport.ts)
 
@@ -171,7 +176,7 @@ void main() {
 | --- | --- |
 | 原生 2D 原图 | `GL_RGBA8`，缩小和放大都用 `GL_NEAREST`，边界 `GL_CLAMP_TO_EDGE`。原尺寸导出避免额外空间模糊。 |
 | 原生 3D LUT | `GL_RGB32F`，`GL_LINEAR`，三轴 `GL_CLAMP_TO_EDGE`，只用基准层。 |
-| 原生后处理缓冲 | 主调色与最终合成使用源尺寸 `GL_RGBA8` FBO；晕光提取和模糊用半分辨率 `GL_RGBA8` ping-pong FBO。缺省或全零 `post_fx` 仍走原单遍查表路径。 |
+| 原生后处理缓冲 | 主调色与最终合成使用源尺寸 `GL_RGBA8` FBO，晕光提取和模糊用半分辨率 `GL_RGBA8` ping-pong FBO。自定义 Shader 未生效且 `post_fx` 缺省或全零时走原单遍查表路径。 |
 | 浏览器 2D 静图 | `texImage2D` 上传，`generateMipmap` 生成金字塔，`LINEAR_MIPMAP_LINEAR` 缩小、`LINEAR` 放大。缩小过滤效果取决于实际采样步骤。 |
 | 浏览器 2D 视频 | 当前时间未变、纹理已就绪且无跳转时复用纹理；更新帧时 `texImage2D`，不生成 mipmap，使用 `LINEAR`。宽度大于 1920 时先尝试用 2D canvas 缩小。 |
 | 浏览器 3D LUT | `texImage3D` 优先 `RGB16F`，上传报错时尝试 `RGB32F`，使用 `LINEAR` 和三轴钳边；还会请求浮点线性过滤扩展。 |
@@ -182,13 +187,13 @@ void main() {
 
 1. **调色底图。** `passGrade` 关闭混合，使用 `VS_FULL` 和 `FS_GRADE`，写入保持原图尺寸、长边不超过 2560 的 RGBA8 `graded` 离屏目标。使用全幅 UV，暂不施加缩放、平移和视口适配。后处理未启用时，原生 worker 使用既有单遍快路径，缺省 `post_fx` 与全零 `post_fx` 输出逐像素完全一致，测试最大差异为 0。
 2. **高光提取与模糊。** `passBloomChain` 把 $\mathbf C\,\mathrm{smoothstep}(0.55,0.82,Y)$ 写到约半宽半高的 `ping`，Alpha 存阈值权重。每轮水平 `ping → pong`、垂直 `pong → ping`，共两轮，步距分别为 1 和 2 个纹素。`FS_BLUR` 对偏移 −4 到 4 使用对称权重 $[0.227027,0.1945948,0.1216216,0.054054,0.016216]$，累加后除以权重和。单轮把一个可分离的 9×9 核拆为两个方向的 9 次采样。81 对 18 是理论采样次数对照，实际还包括中间缓冲读写、8 位量化和第二轮的不同步距。
-3. **合成与比较。** `passComposite` 关闭混合并写入 straight RGBA，按 $\mathbf u=(\mathbf s-0.5-\mathbf{pan})/(\mathbf{aspect}\,\mathrm{zoom})+0.5$ 逆映射视口坐标。$\mathbf u$ 越界时输出透明。画幅内效果为 $\mathbf g+0.85\,\mathrm{bloomAmt}\,(1.05,0.98,0.92)\odot\mathbf B$，其中 $\mathbf g$ 为调色 RGB，$\mathbf B$ 为模糊高光。分屏用未变换的 `vScreenUv.x < uSplitRatio` 判定，左侧取原图，右侧取效果。按住原图模式取原图。原生端使用同一份 `post_composite.frag` 数学并透传 Alpha。[统一片元着色器](../shaders/post_composite.frag) · [C++ 调用](../engine/gl_renderer.cpp)
+3. **合成与比较。** `passComposite` 关闭混合并写入 straight RGBA，按 $\mathbf u=(\mathbf s-0.5-\mathbf{pan})/(\mathbf{aspect}\,\mathrm{zoom})+0.5$ 逆映射视口坐标，越界时输出透明。共享片元着色器按 **色阶与 Sobel 描边 → 暖调晕光 → 径向色散 → 暗角** 执行。分屏用未变换的 `vScreenUv.x < uSplitRatio` 判定，左侧取原图，右侧取效果。按住原图模式取原图。两端透传源图 Alpha。[统一片元着色器](../shaders/post_composite.frag) · [C++ 调用](../engine/gl_renderer.cpp)
 
 Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次模糊、一次合成，共 7 次绘制。晕光关闭时跳过提取与模糊，合成使用 1×1 黑纹理。三阶段是逻辑分组。[着色器和调用序列](../frontend/src/core/gl_viewport.ts)
 
-调色后的空间特效由共享 `post_composite.frag` 实现，包括色散、三渲二亮度分段、按归一化步长的 Sobel 描边、暖色晕光叠加与径向暗角。C++ 导出将原图、调色底图、半分辨率 Bloom 缓冲和合成结果放在离屏目标上；浏览器主视口按源图尺寸和 2560 长边上限复用这些目标。视频播放 12 帧的浏览器复核中，FBO 创建数保持 10，帧上传数由 4 增至 12。[共享后处理着色器](../shaders/post_composite.frag) · [C++ 多遍实现](../engine/gl_renderer.cpp) · [视频 FBO 复用](../frontend/src/core/gl_viewport.ts)
+色阶和 Sobel 描边从未色散的调色底图采样。亮度分段以 RGB 的统一增益保留色彩，Sobel 步长为 $\mathrm{clamp}(\min(w,h)/900,1,3)/(w,h)$。暖调晕光为 $0.85\,\mathrm{bloomAmt}\,(1.05,0.98,0.92)\odot\mathbf B$，其中 $\mathbf B$ 为模糊高光。色散偏移为 $\mathbf d(\mathbf d\cdot\mathbf d)(\mathrm{aberration}/100)\times0.022$，$\mathbf d=\mathbf u-0.5$，正负偏移位置分别为红、蓝通道供样。中心与偏移位置的描边强度共同抑制色散，最后按校正宽高比后的径向距离乘上暗角衰减。视频播放 12 帧的早期浏览器复核中，FBO 创建数保持 10，帧上传数由 4 增至 12。[共享后处理着色器](../shaders/post_composite.frag) · [C++ 多遍实现](../engine/gl_renderer.cpp) · [视频 FBO 复用](../frontend/src/core/gl_viewport.ts)
 
-`maybeSampleHistogram` 用 `HIST_INTERVAL_MS = 100` 节流。静图在 `histDirty` 时采样，视频播放时可周期采样，暂停或结束后等待新的脏标记。部分素材或 LUT 更新会重置计时基准。统计路径会再次执行所需离屏调色和晕光，然后用 `passCompositeFull` 把全图效果合成到 64×64 FBO。分屏、缩放与画布留白不会进入统计。同步 `gl.readPixels` 取回 4,096 个 RGBA8 样本，跳过 Alpha 小于 8 的样本，分别对 R/G/B 与 $\mathrm{round}(0.2126R+0.7152G+0.0722B)$ 累计 256 档。归档未单独记录直方图的回读耗时。[Web 直方图实现](../frontend/src/core/gl_viewport.ts) · [曲线绘制](../frontend/src/components/histogram_view.ts)
+`maybeSampleHistogram` 用 `HIST_INTERVAL_MS = 100` 节流。静图在 `histDirty` 时采样，视频播放时可周期采样，暂停或结束后等待新的脏标记。部分素材或 LUT 更新会重置计时基准。标准路径重新执行所需的离屏调色与晕光，并将全图效果写入 64×64 FBO。自定义 Shader 生效时，统计路径使用已完成该效果的离屏结果。分屏、缩放与画布留白不会进入统计。同步 `gl.readPixels` 取回 4,096 个 RGBA8 样本，跳过 Alpha 小于 8 的样本，分别对 R/G/B 与 $\mathrm{round}(0.2126R+0.7152G+0.0722B)$ 累计 256 档。归档未单独记录直方图的回读耗时。[Web 直方图实现](../frontend/src/core/gl_viewport.ts) · [曲线绘制](../frontend/src/components/histogram_view.ts)
 
 ### 3.5 LUT 点云与 2D 像素取样
 
@@ -198,13 +203,27 @@ Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次�
 
 `LutAtlasView` 把 3D LUT 展开为 2D 切片图集，可切换 R / G / B 切片轴、矩阵网格或单行长条，并无级缩放、平移和探测纹素。图集按原始 B 慢、G 次、R 快的存储索引回读数据，探针显示坐标、归一化 RGB 与 LUT 输出。[切片实现](../frontend/src/core/lut_atlas_view.ts) · [截图](screenshots/05-2d-lut-slices.png)
 
-2D 视口的映射热力图逐像素显示输入与 LUT 映射结果的 RGB 欧氏距离，提供 0.25 灵敏档与 0.50 标准档，取色探针同步移动色标指针。左侧观察区可切换 RGB 直方图和 $Cb$–$Cr$ 色度矢量示波器，后者显示肤色参考线。第三张新截图呈现三渲二、晕光和矢量示波器。[热力图与取色联动](../frontend/src/app/workbench.ts) · [直方图与矢量示波器](../frontend/src/components/histogram_view.ts) · [截图](screenshots/06-ta-fx-vectorscope.png)
+2D 视口的映射热力图逐像素显示输入与 LUT 映射结果的 RGB 欧氏距离，提供 0.25 灵敏档与 0.50 标准档，取色探针同步移动色标指针。左侧观察区可切换 RGB 直方图和 $Cb$–$Cr$ 色度矢量示波器，后者显示肤色参考线。截图中的矢量示波器与三渲二和晕光效果同时展示。[热力图与取色联动](../frontend/src/app/workbench.ts) · [直方图与矢量示波器](../frontend/src/components/histogram_view.ts) · [截图](screenshots/06-ta-fx-vectorscope.png)
+
+### 3.6 AI Shader 合成、安检与原生导出
+
+用户描述、可选原图统计与 JPEG 缩略图由 `POST /api/ai/shader` 发给配置的模型。编辑或修复时可携带 `current_code`，修复再附 `compile_error`。提案包含 `name`、`description`、`glsl_code`、`params` 和 `uses_time`，其中 `params` 有 1–4 组滑杆，记录 `index`、`label`、`min`、`max`、`default`、`value`。前端通过 uniform 调整参数和混合强度，支持冻结动画时钟。[API 请求体](../api/server.py) · [提案校验](../ai/shader_lab.py) · [实验室交互](../frontend/src/components/shader_lab_panel.ts)
+
+纯函数入口签名如下。源码只能包含函数定义，`uv` 为左上原点，`texSize` 为输入尺寸，`uTime` 的单位为秒。Python 和 TypeScript 分别检查源码长度（最多 8192 字符）、入口签名、禁止语法与调用图。禁止预处理、`while`、`do`、`discard`、`gl_FragCoord` 等 `gl_` 变量及递归。带花括号的整数 `for` 支持负起点与正整数步进，限制单循环 48 次、嵌套两层、每像素估算循环 320 步及函数调用 1024 次，循环体不可写回计数器。驱动负责最终 GLSL 类型检查、编译和链接。[Python 安检](../ai/shader_sandbox.py) · [TypeScript 安检](../frontend/src/core/shader_sandbox.ts)
+
+```glsl
+vec3 applyCustomFx(sampler2D uTex, vec2 uv, vec2 texSize, float uTime, vec4 uParams)
+```
+
+服务先剥离模型开头完整的 `<think>` 块及外层 Markdown 围栏，再解析严格 JSON。解析或静态校验失败可补发一次修复请求。前端执行 WebGL2 编译或链接，失败时最多发出两轮模型修复请求，原有效果保留到新程序通过。接口通过 `source` 区分 `online`、`offline_preset`、`error`，失败返回 `error_code` 与 `fallback_reason`，覆盖网络/TLS、超时、限流、JSON 和静态安检等问题。没有密钥或强制离线时，只有明确命中模板关键词才会自动应用。五个预验证模板也可手动加载，分别是 CRT 电视、Kuwahara 油画、漫画半调网点、红外热成像和 VHS 故障。[生成、模板与 JSON 处理](../ai/shader_lab.py) · [分类诊断](../api/server.py) · [模板与导出测试](../tests/test_engine.py)
+
+静图导出捕获已应用的 `custom_shader` 源码、混合系数、滑杆值和最近渲染时间。Python 再做静态校验，将源码写入任务目录中的 `custom_fx.glsl`，请求 JSON 通过 `custom_shader_path`、`custom_mix`、`custom_time`、`custom_p0` 到 `custom_p3` 传递文件路径和数值。worker 检查规范化后的源码文件位置及长度，将函数注入 `custom_fx_wrapper.frag`，在标准后处理完成后进行一次动态合成。共用包装器对 NaN/Inf 回退到底图 RGB，混合结果钳制到 $[0,1]$，底图 Alpha 直通。最终 PNG 无损编码回读的 RGBA8。[导出快照](../frontend/src/components/shader_lab_panel.ts) · [文件桥接](../app/engine_client.py) · [路径核验](../engine/main.cpp) · [原生合成](../engine/gl_renderer.cpp) · [共享包装器](../shaders/custom_fx_wrapper.frag)
 
 ## 四、暗房界面与交互设计
 
 工作台在深灰背景上用明度分层，顶部集中导入、对比模式与导出，左侧是 RGB/亮度直方图和六种风格预设，中央是预览、缩放、强度和晕光控制，右侧是自然语言输入、变化清单与折叠参数组。琥珀色用于主操作和部分激活状态，冷暖、绿品红、色相和饱和度分别使用不同语义渐变。数值区域使用等宽数字样式减轻读数宽度变化。[界面层级与配色](../frontend/src/theme/tokens.css) · [布局样式](../frontend/src/theme/layout.css) · [参数面板](../frontend/src/components/param_panel.ts)
 
-手动滑杆在 `input` 时更新值，在 `change` 时提交快照。参数名支持双击归零，数值支持双击录入。Web `StateStore` 最多保留 64 份参数与强度快照，包含当前条目，撤销后继续编辑会截断重做分支。Bloom、外部 LUT 数据和素材不在 `ColorSnapshot` 内。AI 返回后，`showAiDiff` 比较提案前后值，曝光变化大于 0.005 EV、其他字段变化大于 0.5 时进入列表，显示原值、结果值和增量，同时高亮相应参数行。RGB 波形动画用于等待反馈，进度不来自模型或 LUT 烘焙的百分比。[状态历史](../frontend/src/core/state_store.ts) · [参数操作](../frontend/src/components/param_panel.ts) · [差异逻辑](../frontend/src/app/workbench.ts) · [RGB 波形](../frontend/src/components/rgb_wave_loader.ts)
+手动滑杆在 `input` 时更新值，在 `change` 时提交快照。参数名支持双击归零，数值支持双击录入。Web `StateStore` 最多保留 64 份快照，包括当前条目。快照涵盖参数、强度、Bloom 与四项 TA 滑杆，撤销后继续编辑会截断重做分支。外部 LUT、素材与自定义 Shader 分别由各自组件管理。AI 返回后，`showAiDiff` 比较提案前后值，曝光变化大于 0.005 EV、其他字段变化大于 0.5 时进入列表，显示原值、结果值和增量，同时高亮相应参数行。RGB 波形动画用于等待反馈，进度不来自模型或 LUT 烘焙的百分比。[状态历史](../frontend/src/core/state_store.ts) · [参数操作](../frontend/src/components/param_panel.ts) · [差异逻辑](../frontend/src/app/workbench.ts) · [RGB 波形](../frontend/src/components/rgb_wave_loader.ts)
 
 空状态支持从拖放中识别图片、视频与 `.cube`，也可生成 1600×1000 的晚霞示例图。示例包含 24 格采用 ColorChecker Classic 近似 sRGB 值的数字色样及 11 级灰阶条，供演示和观察色彩变化。视频 HUD 提供播放／暂停、时间、跳转和源帧率显示。中央画布支持分屏拖动、缩放与平移。[示例生成](../frontend/src/components/sample_scene.ts) · [媒体控制](../frontend/src/components/viewport_hud.ts) · [交互分发](../frontend/src/app/workbench.ts)
 
@@ -216,6 +235,7 @@ Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次�
 | [3D 色彩立方体与取样向量](screenshots/04-3d-cube-probe.png) | 在 2D 色卡上 Shift+点击钉住蓝色色块，再跳转到 3D 查看原色与 LUT 映射色。 |
 | [R 轴 2D LUT 切片](screenshots/05-2d-lut-slices.png) | 展开 33 张 R 轴切片，矩阵排列并显示纹素探针读数。 |
 | [三渲二、晕光与矢量示波器](screenshots/06-ta-fx-vectorscope.png) | 展示彩色场景的三渲二与晕光效果，以及带肤色参考线的 $Cb$–$Cr$ 示波器。 |
+| [AI Shader 实验室](screenshots/07-ai-shader-lab.png) | 1440×900 实机截取。MiniMax-M4 在线生成雨夜水波折射，编译后冻结当前帧，展示生效徽章、两个动态参数及 GLSL 源码抽屉。 |
 
 ## 五、五维定量实验与验收证据
 
@@ -288,15 +308,18 @@ Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次�
 
 2026-11-20 的 JSON 记录 `passed=18`、`total=18`。它记录四角 Alpha 全为 0，滚轮缩放 100% → 108%，静图 `minFilter=9987`（`0x2703`），直方图彩色像素 2,236、垂直跨度约 97.27%。Bloom 从 0% 调到 80% 时，该场景中央采样区域的 RGB 通道均值从约 124.21 升到 224.79，记录是亮度读数。D1/D2 在脚本中跳过视频后仍标记通过，F1/F2/F3 写入手工或单测说明的占位结果。该矩阵未存档实测的 Bloom 播放 FPS，部分界面条目的断言也仅检查状态或元素可见性。[阶段七原始结果](../runtime/benchmark_results/stage7_acceptance_matrix.json) · [验收脚本](../tools/acceptance_stage7_matrix.py) · [验收说明](STAGE7_ACCEPTANCE_REPORT.md)
 
-2026-12-06 体检基线运行 `.\.venv\Scripts\python.exe -m unittest discover -s tests -q`，**224 项通过，25.922 s**。本次文档与截图更新后再次复跑，仍为 **224 项通过，29.086 s**。在 `frontend/` 运行 `npm run build`，TypeScript 与 Vite 构建均通过。运行输出有一条 Starlette `TestClient` 弃用提示，不影响测试结果。五维数据仍来自 2026-11-18 归档，与本次测试日期独立。[测试源目录](../tests/) · [前端构建命令](../frontend/package.json)
+2026-12-07 封版复跑 `.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s tests -q`，**240 项通过，79.650 s**。前端 `npm run build` 通过 TypeScript 检查和 Vite 生产构建。同日 CMake 重编的 `build-arm64/Release/render_worker.exe` 为 365,056 字节，时间戳 11:20:01（UTC+8），`--selftest` 在 Mesa/D3D12 的 OpenGL 4.1 Core 下通过。五维数据仍来自 2026-11-18 归档。[测试源目录](../tests/) · [前端构建命令](../frontend/package.json) · [Worker 查找规则](../app/paths.py)
 
 ### 5.7 静图后处理导出与 WebGL2 像素对照
 
-2026-12-06 使用内置 1600×1000 示例图、`cinematic` 参数预设、33³ LUT、strength=1、Bloom=75%，并将 `cel_bands`、`cel_edge`、`aberration`、`vignette` 均设为 100，比较 WebGL2 全图离屏合成 RGBA8 与 `/api/export/image` 原生 C++17/OpenGL PNG。比较包含 4,800,000 个 RGB 通道样本，平均绝对差为 0.02791 个 8-bit 码值（0.0001095，即 0.02791/255），99.8366% 像素的三个通道误差都不超过 2，最大单通道误差为 24，Alpha 最大误差为 0。浏览器 OpenGL 错误为 0。[示例图生成](../frontend/src/components/sample_scene.ts) · [WebGL2 合成与 FBO](../frontend/src/core/gl_viewport.ts) · [共享后处理着色器](../shaders/post_composite.frag) · [C++ 导出调用](../engine/gl_renderer.cpp) · [静图 API](../api/server.py) · [Python 导出管线](../app/pipeline.py)
+2026-12-07 使用内置 1600×1000 示例图、`cinematic` 预设、33³ LUT、strength=1，比较 WebGL2 全图离屏 RGBA8 和 `/api/export/image` 输出的 C++17/OpenGL PNG。两组均为 Bloom=1，`cel_bands`、`cel_edge`、`aberration`、`vignette` 各为 100。附加组采用现场由 MiniMax-M4 生成的 4×4 Bayer 有序抖动 Shader，使用生成的参数值、混合强度 1、时间 0。每组包含 4,800,000 个 RGB 通道样本，WebGL 错误码为 0。[示例图](../frontend/src/components/sample_scene.ts) · [参数预设](../presets/cinematic.json) · [WebGL2 合成](../frontend/src/core/gl_viewport.ts) · [共享着色器](../shaders/post_composite.frag) · [静图 API](../api/server.py)
 
-该复测确认静图导出已接入原生多遍后处理。用户提供的 0.076/255 平均差没有对应的存档原始结果，且本次条件下测得 0.02791/255，因此不将 0.076/255 作为本次核验值。像素误差比例依赖输入图像、参数、LUT、后处理强度、GPU 与驱动。一次浏览器视频播放记录 12 帧期间 FBO 创建数为 10 且保持不变，帧纹理上传由 4 次增至 12 次。[静图导出](../app/pipeline.py) · [视频帧与 FBO 管理](../frontend/src/core/gl_viewport.ts)
+| 组合 | 平均 RGB 绝对误差（归一化） | 三通道误差均 ≤2 的像素 | 单通道最大差（码值） | Alpha 最大差（码值） |
+| --- | ---: | ---: | ---: | ---: |
+| 五项标准特效全开 | 0.029261/255 | 99.856% | 24 | 0 |
+| 五项全开与 Bayer Shader | 0.035805/255 | 99.937% | 91 | 0 |
 
-另以同一图像和后处理设置，将 LUT 参数依次切换为 identity、warm、cinematic 预设，重复比较的平均 RGB 绝对误差分别为 0.01480、0.05064、0.02791 个 8-bit 码值；每组中三个通道误差同时不超过 2 的像素占比分别为 99.9018%、99.7473%、99.8366%。这些数值说明结果会随 LUT 参数变化。[预设参数](../presets/) · [WebGL2 渲染](../frontend/src/core/gl_viewport.ts) · [C++ 静图导出](../app/pipeline.py)
+平均值按所有 RGB 通道样本计算。离散抖动可以把阈值附近的微小输入变化放大为不同的输出级，因此表中也保留了最大码值差。这一对照只覆盖列出的素材、参数和运行环境。透明像素的 Alpha 透传也由单独的原生测试覆盖。[自定义效果原生测试](../tests/test_engine.py)
 
 ## 六、仓库文件与职责索引
 
@@ -307,9 +330,10 @@ Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次�
 | [`frontend/src/components/`](../frontend/src/components/) | `color_probe.ts` 取色和 2D/3D 钉选，`histogram_view.ts` RGB 直方图与 $Cb$–$Cr$ 矢量示波器，`sample_scene.ts` 示例图，`param_panel.ts` 滑杆，`media_stage.ts` 分屏线，`top_toolbar.ts` 工具栏，`viewport_hud.ts` 视口和视频控件。 |
 | [`frontend/src/services/`](../frontend/src/services/) | `api_client.ts` API 和 Base64 解码，`job_watch.ts` 任务进度。 |
 | [`engine/`](../engine/) | `main.cpp` worker 请求与响应，`gl_renderer.cpp` 离屏绘制，`cube.cpp` 原生 LUT 文件读取，`rgba_bridge.cpp` 像素桥，`json_lite.cpp` 轻量 JSON 解析。 |
-| [`shaders/`](../shaders/) | `fullscreen.vert`、`grade.frag`、`bloom_extract.frag`、`bloom_blur.frag`、`post_composite.frag` 五份 GLSL 330 Core 源码；WebGL2 视口复用后三份后处理片元代码。 |
+| [`shaders/`](../shaders/) | `fullscreen.vert`、`grade.frag`、`bloom_extract.frag`、`bloom_blur.frag`、`post_composite.frag` 五份基础源码及动态 `custom_fx_wrapper.frag`。WebGL2 复用三份标准后处理片元源码及动态包装器。 |
 | [`baker/`](../baker/) · [`schemas/`](../schemas/) · [`presets/`](../presets/) | `color_transform.py` 数学与烘焙，`params.py` 校验与预设加载，`cube_reader.py` / `cube_writer.py` 文件读写。保留 v1/v2 Schema 与 identity、warm、cool、soft、cinematic、mono 六份预设。 |
-| [`ai/`](../ai/) | `provider.py` 配置与 provider 工厂，`deepseek.py` OpenAI 兼容多模态解析、重试与降级，`offline.py` 离线规则，`post_fx_intent.py` 空间效果意图触发，`prompts.py` 结构化提示。 |
+| [`ai/`](../ai/) | `provider.py` 配置与 provider 工厂，`deepseek.py` OpenAI 兼容多模态解析、重试与降级，`offline.py` 离线规则，`post_fx_intent.py` 空间效果意图触发，`prompts.py` 结构化提示，`shader_lab.py` Shader 生成与模板，`shader_sandbox.py` Python 静态安检。 |
+| [Shader 实验室](../frontend/src/components/shader_lab_panel.ts) · [WebGL2 静态安检](../frontend/src/core/shader_sandbox.ts) | 参数滑杆、时间冻结、编译修复与导出快照，以及浏览器侧结构和预算检查。 |
 | [`api/`](../api/) | `server.py` HTTP/WS 接口，`job_runner.py` 导出任务与状态，`media_store.py` 文件登记及持久化，`envelope.py` 响应信封。 |
 | [`app/`](../app/) | `ui.py` 与 `session.py` 实现桌面工作台及会话，`pipeline.py` 串联渲染与导出，`engine_client.py` 管理一次性 worker，`image_io.py` 和 `video_io.py` 处理媒体，`batch.py` 与 `batch_export.py` 处理批量任务。 |
 | [`tools/`](../tools/) · [`tests/`](../tests/) | `run_benchmark.py` 与 `benchmark/` 提供五维实验，`acceptance_stage7_matrix.py` 提供浏览器验收快测。测试覆盖数学、Schema、LUT、AI、API、媒体、批处理和原生 worker 等。 |
@@ -317,7 +341,7 @@ Bloom 大于 `0.001` 时，主视口完成一次调色、一次提取、四次�
 
 ## 七、实现边界与课程材料使用说明
 
-- **预览与导出。** 静图 `/api/export/image` 支持参数 LUT 或上传的外部 LUT，并通过 C++17/OpenGL worker 执行同一套五项空间后处理。逐点 3D `.cube` 本身无法表示依赖邻域的 Bloom 等空间效果。视频 `/api/export/video` 与 `/api/export/lut` 使用 16 维参数生成 LUT，不携带浏览器外部 LUT 或空间后处理。浏览器 3D LUT 纹理优先使用 `RGB16F`，原生 LUT 纹理使用 `RGB32F`，加上纹理过滤和 8-bit 中间附件量化，双端有细微像素差异。[Web 导出请求](../frontend/src/app/workbench.ts) · [FastAPI 导出](../api/server.py) · [C++ 后处理](../engine/gl_renderer.cpp) · [着色器](../shaders/)
+- **预览与导出。** 静图 `/api/export/image` 支持参数 LUT 或上传的外部 LUT，并通过 C++17/OpenGL worker 执行同一套五项空间后处理和当前自定义 Shader。逐点 3D `.cube` 本身无法表示依赖邻域的 Bloom 等空间效果。视频 `/api/export/video` 与 `/api/export/lut` 使用 16 维参数生成 LUT，不携带浏览器外部 LUT 或空间后处理。浏览器 3D LUT 纹理优先使用 `RGB16F`，原生 LUT 纹理使用 `RGB32F`，加上纹理过滤和 8-bit 中间附件量化，双端有细微像素差异。[Web 导出请求](../frontend/src/app/workbench.ts) · [FastAPI 导出](../api/server.py) · [C++ 后处理](../engine/gl_renderer.cpp) · [着色器](../shaders/)
 - **按需重绘。** 2D 视口有 `requestAnimationFrame` 调度，静态主画面仍会随循环重绘；直方图已有脏标记与节流。视频上传可以复用当前时间未变的帧，切到 3D 图时暂停主视口绘制。后续可针对画幅、LUT、视频时钟、交互和画布尺寸建立按需更新条件，并测量绘制次数与实际帧时间。[主视口循环](../frontend/src/core/gl_viewport.ts)
 - **静态网页部署。** 当前前端依赖 FastAPI 处理媒体登记、导入 `.cube`、参数烘焙、AI 和导出。静态演示版可以移植本地数学和解析、直接解码本地文件。若保留现有在线 AI、持久化和 FFmpeg/C++ 导出能力，需要保留服务端或另行实现对应路径。[Vite 配置](../frontend/vite.config.ts) · [API 路由](../api/server.py)
 - **课程署名与 AI 使用。** 本文归档的是可核对的项目功能、实现与指标。个人分工、AI 的实际使用范围及是否符合课程规范，应由提交者根据实际开发记录和课程要求据实填写。[项目仓库](https://github.com/Bamzzo/ai-color-workbench)

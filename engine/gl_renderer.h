@@ -15,6 +15,7 @@
 // ============================================================================
 #pragma once
 
+#include <array>
 #include <string>
 
 #include "cube.h"
@@ -31,6 +32,15 @@ struct PostFxParams {
         return bloom > 1e-4f || cel_bands > 1e-4f || cel_edge > 1e-4f ||
                aberration > 1e-4f || vignette > 1e-4f;
     }
+};
+
+struct CustomShader {
+    std::string code;
+    std::array<float, 4> params{};
+    float mix = 0.0f;
+    float time = 0.0f;
+
+    bool active() const { return mix > 1e-4f && !code.empty(); }
 };
 
 // 隐藏窗口上的 OpenGL 3.3 渲染器。
@@ -52,7 +62,8 @@ public:
 
     // 编码域 sRGB 进、编码域 sRGB 出。Alpha 按字节原样拷贝，不参与查表。
     bool render(const RgbaImage& input, const CubeLut& lut, float strength,
-                RgbaImage& output, std::string& error, const PostFxParams& fx = {});
+                RgbaImage& output, std::string& error, const PostFxParams& fx = {},
+                const CustomShader& custom = {});
 
     // 形如 "版本 | 渲染器 | 厂商"，便于日志和答辩时确认实际落到哪块 GPU。
     std::string glInfo() const { return glInfo_; }
@@ -62,9 +73,11 @@ private:
     bool initGlfw(std::string& error);
     // 读取并编译 fullscreen.vert / grade.frag，链成一个程序对象。
     bool loadProgram(const std::string& shaderDir, const char* fragment,
-                     unsigned int& program, std::string& error);
+                     unsigned int& program, std::string& error, const std::string& customCode = {});
     bool renderPostFx(unsigned int image, unsigned int graded, int width, int height,
-                      const PostFxParams& fx, RgbaImage& output, std::string& error);
+                      const PostFxParams& fx, unsigned int resultFbo, std::string& error);
+    bool renderCustomFx(unsigned int base, int width, int height, const CustomShader& custom,
+                        unsigned int resultFbo, std::string& error);
     // 只释放窗口和 GLFW，不碰已经删掉的着色器对象。
     void releaseGl();
 
@@ -76,6 +89,7 @@ private:
     unsigned int blur_ = 0;
     unsigned int composite_ = 0;
     unsigned int vao_ = 0;      // 空顶点数组对象。Core Profile 绘制前必须绑定 VAO，即使不用 VBO。
+    std::string shaderDir_;
     int maxTextureSize_ = 0;    // GL_MAX_TEXTURE_SIZE，2D 原图单边上限。
     int max3dTextureSize_ = 0;  // GL_MAX_3D_TEXTURE_SIZE，LUT 单边上限。
     std::string glInfo_;

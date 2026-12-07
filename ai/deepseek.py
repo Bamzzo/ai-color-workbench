@@ -28,6 +28,7 @@ from .prompts import MAX_INTENT_CHARS, POST_FX_GUIDE, SYSTEM_PROMPT, build_user_
 from .provider import AIError, AIConfig, Proposal, summary_from_params
 
 LOGGER = logging.getLogger("ai_color.ai")
+SHADER_LOGGER = logging.getLogger("uvicorn.error.shader")
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_IMAGE_URL_CHARS = 30 * 1024
 JPEG_DATA_PREFIX = "data:image/jpeg;base64,"
@@ -235,10 +236,12 @@ class DeepSeekProvider:
             time.sleep(delay)
 
     def _post(
-        self, messages: list[dict], remaining: float, request_id: str, with_image: bool
+        self, messages: list[dict], remaining: float, request_id: str, with_image: bool,
+        *, token_budget: int = 1200, shader: bool = False,
     ) -> str:
         cfg = self.config
-        read_timeout = max(1.0, min(cfg.timeout_seconds, remaining))
+        read_limit = cfg.shader_timeout_seconds if shader else cfg.timeout_seconds
+        read_timeout = max(0.1, min(read_limit, remaining))
         connect_timeout = max(1.0, min(cfg.connect_timeout_seconds, remaining))
         pool_timeout = max(0.5, min(cfg.pool_timeout_seconds, remaining))
         timeout = httpx.Timeout(
@@ -257,7 +260,7 @@ class DeepSeekProvider:
             "messages": messages,
             "response_format": {"type": "json_object"},
             "temperature": cfg.temperature,
-            "max_tokens": 1200,
+            "max_tokens": token_budget,
             "stream": False,
         }
         if cfg.provider == "minimax":
@@ -265,7 +268,7 @@ class DeepSeekProvider:
             # budget that includes thinking. The JSON contract is checked locally.
             for key in ("response_format", "max_tokens", "temperature"):
                 payload.pop(key)
-            payload.update(max_completion_tokens=4096, reasoning_effort="low")
+            payload.update(max_completion_tokens=max(4096, token_budget), reasoning_effort="low")
         url = cfg.base_url + "/chat/completions"
         try:
             with httpx.Client(
@@ -273,6 +276,7 @@ class DeepSeekProvider:
                 headers=headers,
                 follow_redirects=False,
                 transport=self._transport,
+                trust_env=cfg.trust_env_proxy,
             ) as client:
                 with client.stream("POST", url, json=payload) as response:
                     if response.status_code != 200:
@@ -287,7 +291,7 @@ class DeepSeekProvider:
                             and _image_unsupported(snippet.decode("utf-8", errors="replace"))
                         ):
                             raise _ImageUnsupported()
-                        raise self._status_error(status, b"" if with_image else snippet)
+                        raise self._status_error(status, b"" if with_image or shader else snippet)
 
                     body = bytearray()
                     for chunk in response.iter_bytes():
@@ -297,15 +301,27 @@ class DeepSeekProvider:
         except AIError:
             raise
         except httpx.TimeoutException as exc:
+            if shader:
+                phase = {
+                    httpx.ConnectTimeout: "建立连接", httpx.ReadTimeout: "读取模型响应",
+                    httpx.WriteTimeout: "发送请求", httpx.PoolTimeout: "等待连接",
+                }.get(type(exc), "等待模型")
+                raise _Retryable("SHADER_TIMEOUT", f"{phase}超时（上限 {read_limit:g}s，实际读时限 {read_timeout:.1f}s）") from exc
             raise _Retryable("AI_NETWORK", "网络超时") from exc
         except httpx.NetworkError as exc:
+            if shader:
+                raise _Retryable("AI_NETWORK", f"模型服务连接失败（{type(exc).__name__}）") from exc
             raise _Retryable("AI_NETWORK", f"网络错误: {exc}") from exc
         except httpx.HTTPError as exc:
+            if shader:
+                raise _Retryable("AI_NETWORK", f"与模型服务的 HTTP 通信失败（{type(exc).__name__}）") from exc
             raise _Retryable("AI_NETWORK", f"HTTP 客户端错误: {exc}") from exc
 
         try:
             data = json.loads(bytes(body).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if shader:
+                raise AIError("SHADER_JSON", f"服务响应不是合法 JSON：{exc}") from exc
             raise AIError("AI_SCHEMA", "模型响应不是合法 JSON") from exc
         if cfg.provider == "minimax" and isinstance(data, dict):
             status = data.get("base_resp")
@@ -314,11 +330,18 @@ class DeepSeekProvider:
                     raise _ImageUnsupported()
                 raise AIError("AI_NETWORK", f"MiniMax 请求失败（状态码 {status['status_code']}）")
         try:
-            content = data["choices"][0]["message"]["content"]
+            choice = data["choices"][0]
+            content = choice["message"]["content"]
         except (KeyError, IndexError, TypeError) as exc:
             raise AIError("AI_SCHEMA", "模型响应缺少 choices[0].message.content") from exc
         if not isinstance(content, str):
             raise AIError("AI_SCHEMA", "模型 content 不是字符串")
+        if shader:
+            finish = choice.get("finish_reason")
+            SHADER_LOGGER.info("shader id=%s content_chars=%d finish=%s", request_id, len(content),
+                               finish if finish in ("stop", "length", "content_filter") else "other")
+            if not content.strip() and finish == "length":
+                raise AIError("SHADER_JSON", "模型达到输出预算，未返回 GLSL JSON")
         return content
 
     @staticmethod

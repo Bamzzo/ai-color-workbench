@@ -18,13 +18,8 @@ float gradeLuma(vec2 uv) {
     return dot(texture(uGraded, uv).rgb, LUMA);
 }
 
-vec3 stylize(vec2 uv, vec3 rgb) {
-    if (uTa.z > 0.0) {
-        // 红、蓝通道沿相反方向取样，位移随色散强度线性增加。
-        vec2 off = (uv - 0.5) * (uTa.z / 100.0) * 0.012;
-        rgb.r = texture(uGraded, clamp(uv + off, 0.0, 1.0)).r;
-        rgb.b = texture(uGraded, clamp(uv - off, 0.0, 1.0)).b;
-    }
+vec3 stylize(vec2 uv, vec3 rgb, out float ink) {
+    ink = 0.0;
     if (uTa.x > 0.01) {
         // 按亮度分段，并在台阶内用 smoothstep 过渡，避免纯量化造成突兀断层。
         float y = dot(rgb, LUMA);
@@ -50,12 +45,26 @@ vec3 stylize(vec2 uv, vec3 rgb) {
         float strength = uTa.y / 100.0;
         float threshold = mix(0.38, 0.11, strength);
         // 梯度越过强度相关阈值后，按边缘强度混入深色描边。
-        float edgeMask = smoothstep(threshold, threshold + 0.18, length(vec2(gx, gy)));
-        rgb = mix(rgb, vec3(0.08, 0.07, 0.09), strength * edgeMask);
+        ink = strength * smoothstep(threshold, threshold + 0.18, length(vec2(gx, gy)));
+        rgb = mix(rgb, vec3(0.08, 0.07, 0.09), ink);
     }
     return rgb;
 }
 #endif
+
+vec3 styleAndBloom(vec2 uv, out float ink) {
+    vec3 rgb = texture(uGraded, uv).rgb;
+#ifdef POST_FX
+    rgb = stylize(uv, rgb, ink);
+#else
+    ink = 0.0;
+#endif
+    if (uBloomAmt > 0.001) {
+        // 将暖调模糊高光层叠到已完成色阶与描边的底图。
+        rgb += 0.85 * uBloomAmt * vec3(1.05, 0.98, 0.92) * texture(uBloom, uv).rgb;
+    }
+    return rgb;
+}
 
 #ifdef WEB_PREVIEW
 in vec2 vScreenUv;
@@ -75,15 +84,21 @@ void main() {
         return;
     }
 #endif
-    vec3 rgb = texture(uGraded, vUv).rgb;
+    float centerInk;
+    vec3 rgb = styleAndBloom(vUv, centerInk);
 #ifdef POST_FX
-    rgb = stylize(vUv, rgb);
-#endif
-    if (uBloomAmt > 0.001) {
-        // 晕光以固定暖色偏叠加，亮度由 bloom 强度控制。
-        rgb += 0.85 * uBloomAmt * vec3(1.05, 0.98, 0.92) * texture(uBloom, vUv).rgb;
+    if (uTa.z > 0.01) {
+        // 相对位移随半径平方增长，中心保留锐度，边缘偏移完成风格化后的红蓝通道。
+        vec2 d = vUv - vec2(0.5);
+        float r2 = dot(d, d);
+        vec2 off = d * r2 * (uTa.z / 100.0) * 0.022;
+        float redInk, blueInk;
+        vec3 redSide = styleAndBloom(clamp(vUv + off, 0.0, 1.0), redInk);
+        vec3 blueSide = styleAndBloom(clamp(vUv - off, 0.0, 1.0), blueInk);
+        // 中心或偏移位置落到墨线上时压低通道位移，避免在轮廓两侧复制出彩色边线。
+        float uninked = 1.0 - smoothstep(0.0, 0.5, max(centerInk, max(redInk, blueInk)));
+        rgb.rb = mix(rgb.rb, vec2(redSide.r, blueSide.b), uninked);
     }
-#ifdef POST_FX
     if (uTa.w > 0.0) {
         // 依据归一化后的径向距离衰减四角，uImageAspect 校正非方形图像。
         vec2 p = (vUv - 0.5) * vec2(uImageAspect, 1.0);

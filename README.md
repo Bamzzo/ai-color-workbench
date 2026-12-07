@@ -2,7 +2,7 @@
 
 一套面向图像与视频的本地优先调色工作台：自然语言负责表达调色意图，受约束的 16 维参数负责承载可解释修改，确定性色彩变换将参数烘焙为可复用的 3D LUT。浏览器端以 WebGL2 提供交互预览，Python/FastAPI 负责 AI、LUT 与媒体任务，C++17/OpenGL worker 提供桌面端离屏图像渲染能力。
 
-项目让 AI 改变“如何表达调色”。参数、预设和 LUT 都可以检查或调整；图像与视频导出仍由传统色彩变换管线完成。
+项目保留了可以检查和调整的参数、预设与 LUT。AI Shader 实验室另外把空间特效意图转换为可阅读、可编辑的 GLSL，支持浏览器实时预览和原生静图导出。
 
 ## 一、选题背景与项目定位
 
@@ -20,18 +20,24 @@
 
 `baker/` 中的 `ColorParams` 和色彩变换实现构成参数与 LUT 的核心。当前浏览器预览使用 33³ LUT，导出路径支持 33³ / 65³ `.cube` LUT。浏览器的 3D 纹理采样、C++ OpenGL worker 与 FFmpeg `lut3d` 各自消费 LUT 或参数生成的 LUT，使色彩变换能跨路径复用。
 
-浏览器预览和 C++17/OpenGL 静图导出共用五份 GLSL 着色器，支持晕光、三渲二色阶、Sobel 描边、镜头色散与暗角。视频与 `.cube` 导出使用逐点 3D LUT，`.cube` 格式本身不能编码依赖邻域像素的空间效果。
+浏览器预览和 C++17/OpenGL 静图导出共用标准后处理公式。合成顺序为 **色阶与 Sobel 描边 → 暖调晕光 → 径向色散 → 暗角**。色散对合成后的图像采样，在墨线附近减弱偏移，原图 Alpha 直接透传。视频与 `.cube` 导出使用逐点 3D LUT。
 
 ### 色彩变换与交互预览
 
 调色器按代码中定义的 `sdr-srgb-v2` 流程处理 16 个有界参数，涵盖基础光影、白平衡与色彩、分离色调。静态图片预览使用 mipmap 减少缩小混叠；视频预览从 HTML video 更新纹理，并复用同尺寸离屏目标。WebGL2 工作台提供效果预览、原图查看、A/B 分屏、缩放平移、RGB 热力图、直方图和 Cb–Cr 矢量示波器。LUT 可在 17³ 点云中检查，也可按 R/G/B 轴展开为 2D 切片图集并逐纹素探测。
+
+### AI Shader 实验室
+
+MiniMax-M4 可结合原图统计与缩略图，按描述生成屏幕空间特效。生成源码只包含函数定义，入口为 `applyCustomFx`，Python 和 TypeScript 各执行一次静态安检。WebGL2 编译或链接失败时，前端可把错误日志和源码发回模型修复，最多两轮。成功后可调整混合强度及 1–4 个参数，动画效果可冻结当前时间。五个已验证的离线模板可直接运行：CRT 电视、Kuwahara 油画、漫画半调网点、红外热成像、VHS 故障。在线失败会显示分类诊断并保留当前画布，用户可重试或主动选模板。
+
+静图导出将当前 Shader 源码写入渲染任务目录，并通过文件路径与 uniform 值交给 C++ worker。`custom_fx_wrapper.frag` 在 OpenGL 端动态编译，应用到标准后处理结果，导出 PNG 无损编码渲染后的 RGBA8。[纯函数契约与导出协议](docs/AI_COLOR_WORKBENCH_TECHNICAL_OVERVIEW.md#36-ai-shader-合成安检与原生导出)
 
 ## 三、系统架构与目录职责
 
 ```text
 浏览器：TypeScript / WebGL2 ── REST / WebSocket ── FastAPI
         ├─ 2D/3D LUT 视图、热力图、双示波器             ├─ ai/ 多模态意图与离线规则
-        ├─ Bloom 与 TA 多遍预览                         ├─ baker/ 色彩变换与 .cube
+        ├─ 标准后处理与动态 Shader 预览                ├─ baker/ 色彩变换与 .cube
         └─ 静图多遍、视频/LUT 导出                     └─ app/ 媒体与任务适配
 
 Tkinter 桌面端 ── app/pipeline.py ── EngineClient ── C++17 / OpenGL worker
@@ -42,11 +48,11 @@ Tkinter 桌面端 ── app/pipeline.py ── EngineClient ── C++17 / Open
 | --- | --- |
 | `frontend/` | TypeScript 工作台、Vite 配置、WebGL2 视口、3D LUT 点云与 R/G/B 2D 切片图集、热力图、双示波器、交互组件与 API 客户端。 |
 | `api/` | FastAPI REST 与 WebSocket 接口、媒体索引、响应封装和导出任务编排。 |
-| `ai/` | DeepSeek / MiniMax 等 OpenAI 兼容接口、图像上下文、离线意图解析、`post_fx` 意图识别与提示构造。 |
+| `ai/` | DeepSeek / MiniMax 等 OpenAI 兼容接口、图像上下文、离线调色、`post_fx` 意图解析、Shader 生成和静态安检。 |
 | `baker/` | 16 维参数模型、色彩变换、LUT 烘焙、`.cube` 读写与校验。 |
 | `app/` | Tkinter 桌面客户端、图像/视频 I/O、共享 pipeline、作业队列和 C++ worker 客户端。 |
 | `engine/` | C++17 请求校验、LUT 与 RGBA 桥接、GLFW/OpenGL 离屏渲染。 |
-| `shaders/` | 原生 worker 的五份 GLSL。浏览器直接复用三份后处理片元着色器，另有 WebGL2 版顶点和调色着色器。 |
+| `shaders/` | 五份基础 GLSL 与动态 `custom_fx_wrapper.frag`。浏览器直接复用三份标准后处理片元着色器及自定义效果包装器。 |
 | `tools/` | 基准测试、阶段验收与项目检查工具。 |
 | `tests/` | Python 自动化测试，覆盖参数、LUT、AI、API、媒体、任务队列与渲染协议等。 |
 | `runtime/benchmark_results/` | 已归档的原始基准数据、报告和图表。运行缓存、上传及导出文件不属于这些测评证据。 |
@@ -69,6 +75,11 @@ Tkinter 桌面端 ── app/pipeline.py ── EngineClient ── C++17 / Open
 | --- | --- |
 | ![R 轴 LUT 纹理切片与纹素探针](docs/screenshots/05-2d-lut-slices.png) | ![三渲二与晕光效果及 Cb-Cr 矢量示波器](docs/screenshots/06-ta-fx-vectorscope.png) |
 | 以矩阵网格展开 LUT 切片，显示纹素坐标与映射值。 | 工作台展示彩色三渲二、75% 晕光及带肤色参考线的矢量示波器。 |
+
+| AI Shader 实验室 |
+| --- |
+| ![AI Shader 实验室生效画面、动态参数滑杆及展开的 GLSL 源码](docs/screenshots/07-ai-shader-lab.png) |
+| 中央显示实时特效，右侧显示生成状态、参数滑杆和源码，底栏标出当前生效的自定义 GLSL。 |
 
 ## 五、五维实验与性能记录
 
@@ -94,7 +105,9 @@ Tkinter 桌面端 ── app/pipeline.py ── EngineClient ── C++17 / Open
 
 在 64³ RGB 探针上，33³ LUT 记录为 **60.069 dB PSNR**、平均 **0.0376 ΔE00**；LUT base64 数据为 **561.5 KiB**，三次烘焙中最佳耗时 **37.0 ms**。离线 provider 在 24 条命令评估中的方向一致率为 **100%**，记录的平均 provider 延迟为 **0.47 ms**。这些数字仅描述对应测评输入和环境。
 
-完整方法、样本和数据见 [`benchmark_report.md`](runtime/benchmark_results/benchmark_report.md) 与 [`benchmark_raw.json`](runtime/benchmark_results/benchmark_raw.json)。报告使用一张固定样例与五类确定性合成场景。阶段七验收记录及其证据范围见 [`STAGE7_ACCEPTANCE_REPORT.md`](docs/STAGE7_ACCEPTANCE_REPORT.md)。另一次跨端核验使用内置 1600×1000 示例图、cinematic 参数、33³ LUT、strength 1、Bloom 75% 和四项 TA 效果 100%。比较 WebGL2 全分辨率离屏结果与原生 PNG 后，平均 RGB 绝对差为 **0.02791/255**，99.8366% 像素的三个通道误差均 ≤2，Alpha 最大差为 0。该单次测量不等同于五维归档基准，细节与差异说明见[技术底稿第 5.7 节](docs/AI_COLOR_WORKBENCH_TECHNICAL_OVERVIEW.md)。
+归档测评使用一张固定样例与五类确定性合成场景，阶段七验收另有独立记录。[测评报告](runtime/benchmark_results/benchmark_report.md) · [原始数据](runtime/benchmark_results/benchmark_raw.json) · [阶段七验收](docs/STAGE7_ACCEPTANCE_REPORT.md)
+
+2026-12-07 使用内置 1600×1000 示例图、cinematic 参数、33³ LUT 和 100% LUT 强度，对比 WebGL2 全分辨率离屏结果与 C++ PNG。五项标准特效全开时，平均 RGB 绝对差为 **0.029261/255**。再叠加现场生成的 Bayer Shader 时为 **0.035805/255**，两组的 **Alpha 最大差均为 0**。[技术底稿第 5.7 节](docs/AI_COLOR_WORKBENCH_TECHNICAL_OVERVIEW.md#57-静图后处理导出与-webgl2-像素对照)
 
 ## 六、本地运行与构建
 
@@ -109,7 +122,7 @@ Copy-Item .env.example .env
 # 按需在本地 .env 配置 AI_PROVIDER / AI_BASE_URL / AI_MODEL / AI_API_KEY；不要提交该文件。
 ```
 
-未配置密钥时，provider 工厂使用离线意图解析。`.env.example` 仅用于说明配置项。
+未配置密钥时，调色走本地规则，Shader 实验室可按关键词匹配内置模板。`AI_DIRECT_DOMAINS` 默认列出 MiniMax 中国站、其余 MiniMax 默认主机和 DeepSeek，命中时 HTTP 客户端显式禁用系统代理。`AI_BYPASS_PROXY=true` 可使全部 AI 请求直连。`AI_SHADER_TIMEOUT_S` 默认 90 秒，后端的一次输出校验修复使用独立读取时限。[配置示例](.env.example)
 
 ### 启动浏览器工作台
 
@@ -152,11 +165,11 @@ npm ci
 npm run build
 ```
 
-2026-12-06 核查基线为 **224 项 Python 单测通过**；体检基线用时 25.922 s，文档与截图收口后的复跑用时 29.086 s。Vite/TypeScript 生产构建通过。后续测试数量会随版本变化，以本地运行输出为准。需要重现五维测评时，可运行 `tools/run_benchmark.py`；测评运行可能耗时数分钟，并会更新 `runtime/benchmark_results/` 中生成的报告和图表。在线 AI 测评需要有效配置及网络连接。
+2026-12-07 汇报基线为 **240 项 Python 单测通过**，Vite/TypeScript 生产构建通过。同日重编的 Release Worker 时间戳为 **2026-12-07 11:20:01**，`--selftest` 通过。五维测评可通过 `tools/run_benchmark.py` 复跑，脚本会更新 `runtime/benchmark_results/` 中的报告和图表。
 
 ## 七、已知边界与后续方向
 
-- 静图 `/api/export/image` 使用原图尺寸，C++ OpenGL worker 执行 LUT 与五项空间后处理，PNG 对生成的 RGBA8 输出无损编码。视频与 `/api/export/lut` 仍使用当前 16 维参数烘焙的逐点 LUT，不携带外部 LUT 或空间效果。PNG 编码无损不表示与原始输入或浏览器预览逐像素完全相同。
+- 静图 `/api/export/image` 使用原图尺寸，支持五项标准后处理及当前自定义 Shader。视频与 `/api/export/lut` 使用当前 16 维参数烘焙的逐点 LUT。
 - 浏览器视频预览使用 `HTMLVideoElement` 和 WebGL2 动画循环；桌面视频路径使用时间线帧预览。原生 worker 的基准计时不能作为浏览器 FPS 指标。
 - 颜色取样用于读取原色与 LUT 映射色，并在 LUT 体积视图中显示空间位置关系；它不会反向修改参数。
 - 阶段七验收矩阵日期为 2026-11-20，部分视频/实机条目标注为跳过或由其他测试佐证。阅读验收结论时应同时查看其证据说明。

@@ -5,6 +5,7 @@ import type { ColorParams, ParamKey } from "../core/params";
 import { StateStore, type CompareMode, type PostFx } from "../core/state_store";
 import { HistogramView } from "../components/histogram_view";
 import { buildTaPanel, ParamPanel } from "../components/param_panel";
+import { buildShaderLabPanel } from "../components/shader_lab_panel";
 import { RgbWaveLoader } from "../components/rgb_wave_loader";
 import { buildTopToolbar } from "../components/top_toolbar";
 import { PresetGrid } from "../components/preset_grid";
@@ -65,6 +66,7 @@ const FX_LABELS: Record<keyof PostFx, string> = {
   aberration: "镜头色散",
   vignette: "物理暗角",
 };
+const SHADER_INTENT = /像素画|抖动|\bBayer\b|水波|折射|素描|排线|油画|\bKuwahara\b|\bCRT\b|扫描线|热成像|半调|网点|拉丝炫光|故障|\bGlitch\b|\bGLSL\b/i;
 
 export function mountWorkbench(host: HTMLElement): void {
   const store = new StateStore();
@@ -118,12 +120,15 @@ export function mountWorkbench(host: HTMLElement): void {
   statusBar.innerHTML = `
     <span class="status-item" id="media-meta">未导入素材</span>
     <span class="status-spacer"></span>
-    <span class="status-item">WebGL2 · Grade → Bloom → Composite</span>
-    <span class="status-sep"></span>
-    <span class="status-item">sdr-srgb-v2</span>
-    <span class="status-sep"></span>
-    <span class="status-item status-lut" id="status-lut">3D LUT · 33³</span>`;
-  const statusLut = statusBar.querySelector("#status-lut") as HTMLSpanElement;
+    <span class="status-item">WebGL2 · sRGB</span>
+    <div class="pipeline-badges" role="group" aria-label="激活的渲染管线">
+      <button type="button" class="pipeline-badge status-lut" id="status-lut" title="查看 LUT" hidden></button>
+      <button type="button" class="pipeline-badge" id="status-ta" hidden></button>
+      <button type="button" class="pipeline-badge" id="status-shader" hidden></button>
+    </div>`;
+  const statusLut = statusBar.querySelector<HTMLButtonElement>("#status-lut")!;
+  const statusTa = statusBar.querySelector<HTMLButtonElement>("#status-ta")!;
+  const statusShader = statusBar.querySelector<HTMLButtonElement>("#status-shader")!;
 
   /* ---------------- 中央光学视口 ---------------- */
   const center = document.createElement("main");
@@ -198,6 +203,11 @@ export function mountWorkbench(host: HTMLElement): void {
   aiBtn.textContent = "✦ AI 生成";
   footer.append(footerHint, aiBtn);
   composer.append(aiInput, footer);
+  const shaderHandoff = document.createElement("div");
+  shaderHandoff.className = "shader-handoff";
+  shaderHandoff.hidden = true;
+  shaderHandoff.innerHTML = '<span>检测到自定义渲染特效意图，建议使用「AI Shader 实验室」生成实时 GLSL。</span>'
+    + '<button type="button" class="btn">一键转入并生成</button>';
 
   const presetBlock = document.createElement("div");
   presetBlock.className = "ai-suggest";
@@ -216,6 +226,7 @@ export function mountWorkbench(host: HTMLElement): void {
     b.dataset.prompt = item.prompt;
     b.addEventListener("click", () => {
       aiInput.value = item.prompt;
+      shaderHandoff.hidden = !SHADER_INTENT.test(aiInput.value);
       for (const other of presetButtons) other.classList.toggle("active", other === b);
       autosizeInput();
       aiInput.focus();
@@ -225,6 +236,7 @@ export function mountWorkbench(host: HTMLElement): void {
     presetGridEl.appendChild(b);
   }
   aiInput.addEventListener("input", () => {
+    shaderHandoff.hidden = !SHADER_INTENT.test(aiInput.value);
     autosizeInput();
     const matched = presetButtons.some((b) => b.dataset.prompt === aiInput.value);
     if (matched) return;
@@ -245,7 +257,7 @@ export function mountWorkbench(host: HTMLElement): void {
   const aiDiff = document.createElement("div");
   aiDiff.className = "ai-diff";
   aiDiff.hidden = true;
-  aiCard.append(aiDiagnosis, composer, presetBlock, aiMeta, aiDiff);
+  aiCard.append(aiDiagnosis, composer, shaderHandoff, presetBlock, aiMeta, aiDiff);
 
   const paramScroll = document.createElement("div");
   paramScroll.className = "glass-card";
@@ -346,6 +358,7 @@ export function mountWorkbench(host: HTMLElement): void {
     const tag = `sRGB · ${size}³`;
     histogram.setLutTag(tag);
     statusLut.textContent = externalId ? `外部 .cube · ${size}³` : `3D LUT · ${size}³`;
+    statusLut.hidden = store.strength <= 0;
     refreshPin();
   }
 
@@ -405,6 +418,24 @@ export function mountWorkbench(host: HTMLElement): void {
     presetGrid.clearActive();
   });
   const syncTaPanel = buildTaPanel(paramScroll, (key, value, commit) => store.setTa(key, value, commit));
+  let shaderModel = "在线模型";
+  void api.shaderStatus().then(info => { shaderModel = info.model || "离线模板匹配"; }).catch(() => {});
+  const shaderLab = buildShaderLabPanel(paramScroll, gl, name => {
+    statusShader.hidden = !name;
+    statusShader.textContent = `自定义 GLSL · ${name}`;
+    statusShader.title = `查看自定义 GLSL · ${name}`;
+  }, () => shaderModel);
+  statusLut.addEventListener("click", () => setCompareMode("lut3d"));
+  statusTa.addEventListener("click", () => {
+    const taPanel = paramScroll.querySelector<HTMLDetailsElement>(".ta-panel")!;
+    taPanel.open = true;
+    taPanel.scrollIntoView({ block: "nearest" });
+  });
+  statusShader.addEventListener("click", shaderLab.focus);
+  shaderHandoff.querySelector("button")!.addEventListener("click", () => {
+    shaderLab.focus();
+    shaderLab.generate(aiInput.value.trim());
+  });
 
   const scheduleBake = debounce(() => {
     if (!store.externalLut && paramsKey(store.params) !== lastBakeKey
@@ -468,6 +499,13 @@ export function mountWorkbench(host: HTMLElement): void {
     gl.setStrength(store.strength);
     gl.setBloom(store.bloom);
     gl.setTa(store.ta);
+    statusLut.hidden = !lutSnapshot || store.strength <= 0;
+    const effects = Object.entries(store.postFx())
+      .filter(([key, value]) => value > (key === "bloom" ? 0.001 : key === "vignette" ? 0 : 0.01))
+      .map(([key]) => FX_LABELS[key as keyof PostFx]);
+    statusTa.hidden = !effects.length;
+    statusTa.textContent = `TA 后处理 · ${effects.length} 项`;
+    statusTa.title = effects.join("、");
     const cubeMode = store.compareMode === "lut3d";
     const atlasMode = cubeMode && cubeView.value === "atlas";
     const heatmapMode = store.compareMode === "heatmap";
@@ -521,6 +559,7 @@ export function mountWorkbench(host: HTMLElement): void {
 
   function resetAll(): void {
     store.resetParams();
+    shaderLab.clear();
     clearAiDiff();
     unpin();
     clearHoverProbe();
@@ -786,6 +825,7 @@ export function mountWorkbench(host: HTMLElement): void {
           "PNG",
           store.postFx(),
           store.externalLut ? externalLutId : undefined,
+          shaderLab.exportSnapshot(),
         );
         jobId = r.job_id;
       } else if (kind === "video" && store.media) {
