@@ -30,7 +30,7 @@ https://github.com/user-attachments/assets/fe7a4f2c-c456-44c6-a2ab-6db24becb2c9
 
 99 秒看完雪夜照片从导入、看图调色、检查色彩空间，到生成星芒效果和导出 PNG 的过程。
 
-[下载实机演示 · 1080p / 60 fps](https://github.com/Bamzzo/ai-color-workbench/releases/download/v1.0.0/walkthrough_1080p_hd.mp4)
+[下载实机演示 · 1080p / 60 fps](https://github.com/Bamzzo/ai-color-workbench/releases/download/v1.0.0/walkthrough_1080p_web.mp4)
 
 ## 系统架构与图形管线
 
