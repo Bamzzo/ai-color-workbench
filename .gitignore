@@ -82,3 +82,25 @@ runtime/.work/
 
 # Historical UI capture contains a local temporary output path.
 docs/test-runs/evidence/2026-11-11-ui-acceptance/03-batch-long-names.png
+
+# Release assets, two-pass encoding logs and local documents
+/_release_stage/
+ffmpeg2pass-*
+*.mp4
+*.docx
+*.pdf
+*.pptx
+
+# Local credentials and signing material
+*.pem
+*.key
+*.p12
+*.pfx
+*.env
+.envrc
+*.local
+secrets/
+.secrets/
+secrets.json
+secrets.toml
+credentials.json
