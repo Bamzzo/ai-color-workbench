@@ -18,19 +18,19 @@
 
 ### 30 秒渲染管线原理动画
 
-<!-- DRAG_AND_DROP: _release_stage/pipeline_1080p_web.mp4 (Pro账号可直接拖 pipeline_1080p_hd.mp4) -->
+https://github.com/user-attachments/assets/260d5a10-cb84-484f-9715-6b50d504f1b7
 
 从一颗像素开始，跟随它穿过色彩变换、三维纹理、离屏缓冲与自定义着色器。
 
-[下载原理动画 · 1080p / 60 fps](https://github.com/Bamzzo/ai-color-workbench/releases/download/v1.0.0/pipeline_1080p_hd.mp4)（v1.0.0 发布后可用）
+[下载原理动画 · 1080p / 60 fps](https://github.com/Bamzzo/ai-color-workbench/releases/download/v1.0.0/pipeline_1080p_hd.mp4)
 
 ### 端到端实机操作演示
 
-<!-- DRAG_AND_DROP: _release_stage/walkthrough_1080p_web.mp4 (Pro账号可直接拖 walkthrough_1080p_hd.mp4) -->
+https://github.com/user-attachments/assets/fe7a4f2c-c456-44c6-a2ab-6db24becb2c9
 
 99 秒看完雪夜照片从导入、看图调色、检查色彩空间，到生成星芒效果和导出 PNG 的过程。
 
-[下载实机演示 · 1080p / 60 fps](https://github.com/Bamzzo/ai-color-workbench/releases/download/v1.0.0/walkthrough_1080p_hd.mp4)（v1.0.0 发布后可用）
+[下载实机演示 · 1080p / 60 fps](https://github.com/Bamzzo/ai-color-workbench/releases/download/v1.0.0/walkthrough_1080p_hd.mp4)
 
 ## 系统架构与图形管线
 
